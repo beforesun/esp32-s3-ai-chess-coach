@@ -21,6 +21,7 @@ static char s_response[768];
 static int s_response_len;
 static volatile bool s_button_click;
 static volatile bool s_button_hold;
+static TaskHandle_t s_host_task;
 /* 15 ms samples. Five seconds held down restarts the game. */
 static const int BUTTON_HOLD_TICKS = 5000 / 15;
 
@@ -40,16 +41,6 @@ static void button_task(void *arg) {
             high++;
             low = 0;
         }
-        uint8_t porta = 0xFF;
-        uint8_t portb = 0xFF;
-        static int last_bit = -1;
-        if (expander_inputs(&porta, &portb)) {
-            int bit = (portb & 1) ? 1 : 0;
-            if (bit != last_bit) {
-                ESP_LOGI(TAG, "B0 is %s", bit ? "high" : "low");
-                last_bit = bit;
-            }
-        }
         if (!held && low >= 3) {
             held = true;
             held_ticks = low;
@@ -60,13 +51,17 @@ static void button_task(void *arg) {
             if (!hold_sent && held_ticks >= BUTTON_HOLD_TICKS) {
                 hold_sent = true;
                 s_button_hold = true;
+                if (s_host_task != NULL) xTaskNotifyGive(s_host_task);
                 ESP_LOGI(TAG, "button hold");
             }
         }
         if (held && high >= 3) {
             held = false;
             if (!hold_sent) {
-                s_button_click = true;
+                if (!audio_is_playing()) {
+                    s_button_click = true;
+                    if (s_host_task != NULL) xTaskNotifyGive(s_host_task);
+                }
                 ESP_LOGI(TAG, "button click");
             }
             hold_sent = false;
@@ -179,7 +174,6 @@ static void upload_audio(void) {
         post_unable("record", board_audio_reason());
         return;
     }
-    vTaskDelay(pdMS_TO_TICKS(700));
     uint8_t *wav = NULL;
     size_t length = 0;
     if (audio_record_wav(&wav, &length, 4000) != ESP_OK) {
@@ -271,6 +265,7 @@ static void play_reply(void) {
 void host_link_task(void *arg) {
     (void)arg;
     bool announced = false;
+    s_host_task = xTaskGetCurrentTaskHandle();
     xTaskCreate(button_task, "button", 4096, NULL, 4, NULL);
     while (true) {
         if (!wifi_is_connected() || BOARD_HOST_URL[0] == '\0') {
@@ -281,26 +276,31 @@ void host_link_task(void *arg) {
         if (!announced) {
             if (say_hello() == ESP_OK) announced = true;
         }
-        if (request("/api/device/pending", HTTP_METHOD_GET, NULL, NULL, 0, 8000) != ESP_OK) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            continue;
-        }
-        const char *action = json_action();
+        /* Service button events immediately before polling /pending for <20ms responsiveness. */
         if (s_button_hold) {
             s_button_hold = false;
             s_button_click = false;
             const char *hold_body = "{\"hold\":true}";
             request("/api/device/button", HTTP_METHOD_POST, "application/json",
                      (const uint8_t *)hold_body, strlen(hold_body), 8000);
-        } else if (s_button_click && !audio_is_playing()) {
+            continue;
+        }
+        if (s_button_click && !audio_is_playing()) {
             s_button_click = false;
             if (request("/api/device/button", HTTP_METHOD_POST, "application/json", (const uint8_t *)"{}", 2, 8000) == ESP_OK
                 && strcmp(json_action(), "capture") == 0) {
                 upload_frame_to("/api/device/button-frame");
             }
-        } else if (strcmp(action, "capture") == 0) upload_frame();
+            continue;
+        }
+        if (request("/api/device/pending", HTTP_METHOD_GET, NULL, NULL, 0, 8000) != ESP_OK) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+            continue;
+        }
+        const char *action = json_action();
+        if (strcmp(action, "capture") == 0) upload_frame();
         else if (strcmp(action, "record") == 0 && !audio_is_playing()) upload_audio();
         else if (strcmp(action, "play") == 0) play_reply();
-        vTaskDelay(pdMS_TO_TICKS(400));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(400));
     }
 }

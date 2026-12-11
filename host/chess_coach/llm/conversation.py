@@ -15,6 +15,7 @@ from chess_coach.game.engine import AnalysisLine
 from chess_coach.llm.validate import validate_speech
 
 logger = logging.getLogger("chess_coach.llm")
+_HTTP = httpx.Client(limits=httpx.Limits(max_keepalive_connections=10, max_connections=20))
 
 
 def _boost_quiet(wav: bytes) -> bytes:
@@ -215,7 +216,7 @@ class Conversation:
     def _ask_deepseek(self, prompt: str) -> str:
         base = self.config.deepseek_base_url.rstrip("/")
         model = self.config.deepseek_model.strip() or "deepseek-flash"
-        response = httpx.post(
+        response = _HTTP.post(
             f"{base}/chat/completions",
             headers={"Authorization": f"Bearer {self.config.deepseek_api_key.strip()}"},
             json={
@@ -281,7 +282,7 @@ class Conversation:
         return validate_speech(board, text.strip())
 
     def _ask_ollama(self, prompt: str) -> str:
-        response = httpx.post(
+        response = _HTTP.post(
             self.config.ollama_url.rstrip("/") + "/api/chat",
             json={
                 "model": self.config.ollama_model,
@@ -346,9 +347,9 @@ class Conversation:
     def _quick_chat(self, url: str, key: str, payload: dict, gemini: bool = False) -> str:
         try:
             if gemini:
-                response = httpx.post(url, params={"key": key}, json=payload, timeout=8)
+                response = _HTTP.post(url, params={"key": key}, json=payload, timeout=8)
             else:
-                response = httpx.post(
+                response = _HTTP.post(
                     url,
                     headers={"Authorization": f"Bearer {key}"},
                     json=payload,
@@ -366,7 +367,7 @@ class Conversation:
 
     def _ask_gemini(self, prompt: str) -> str:
         model = self.config.gemini_model
-        response = httpx.post(
+        response = _HTTP.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
             params={"key": self.config.gemini_api_key},
             json={
@@ -398,7 +399,7 @@ class Conversation:
             return ""
         base = self.config.deepseek_base_url.rstrip("/")
         try:
-            response = httpx.post(
+            response = _HTTP.post(
                 f"{base}/v1/tools/asr",
                 headers={"Authorization": f"Bearer {key}"},
                 files={"file": ("answer.wav", wav, "audio/wav")},
@@ -417,7 +418,7 @@ class Conversation:
             return ""
         for model in ("gpt-4o-mini-transcribe", "whisper-1"):
             try:
-                response = httpx.post(
+                response = _HTTP.post(
                     "https://api.openai.com/v1/audio/transcriptions",
                     headers={"Authorization": f"Bearer {key}"},
                     files={"file": ("answer.wav", wav, "audio/wav")},
@@ -440,7 +441,7 @@ class Conversation:
             return ""
         encoded = base64.b64encode(wav).decode("ascii")
         try:
-            response = httpx.post(
+            response = _HTTP.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 params={"key": key},
                 json={
@@ -471,78 +472,13 @@ class Conversation:
         text = "".join(str(part.get("text", "")) for part in parts).strip()
         return "" if text.upper() == "NONE" else text
 
-    def _see_with_grok(self, jpeg: bytes, previous_fen: str) -> str:
-        """Read the board with Grok through the Cursor plan. The local SDK bridge fails on this Windows Python."""
-        key = self.config.cursor_api_key.strip()
-        if not key or not jpeg:
-            return ""
-        prompt = (
-            "Look at the attached photo of a physical chessboard. The board may be rotated. "
-            "Light-colored pieces are White. Dark-colored pieces are Black. "
-            "The position already recorded is:\n"
-            f"{_piece_list(previous_fen)}\n"
-            "Reply with only the pieces in the photo that are on a different square. "
-            "Write the origin square, the word to, and the destination square. "
-            "If the photo matches the recorded position, reply NONE. "
-            "Do not use tools. Do not edit any files."
-        )
-        try:
-            created = httpx.post(
-                "https://api.cursor.com/v1/agents",
-                auth=(key, ""),
-                json={
-                    "prompt": {
-                        "text": prompt,
-                        "images": [
-                            {
-                                "data": base64.b64encode(jpeg).decode("ascii"),
-                                "mimeType": "image/jpeg",
-                            }
-                        ],
-                    },
-                    "model": {
-                        "id": "grok-4.7",
-                        "params": [
-                            {"id": "fast", "value": "false"},
-                            {"id": "reasoning_effort", "value": "low"},
-                        ],
-                    },
-                },
-                timeout=30,
-            )
-            created.raise_for_status()
-            payload = created.json()
-            agent_id = payload["agent"]["id"]
-            run_id = payload["run"]["id"]
-            deadline = time.monotonic() + 90
-            text = ""
-            status = ""
-            while time.monotonic() < deadline:
-                time.sleep(2)
-                run = httpx.get(
-                    f"https://api.cursor.com/v1/agents/{agent_id}/runs/{run_id}",
-                    auth=(key, ""),
-                    timeout=20,
-                )
-                run.raise_for_status()
-                body = run.json()
-                status = str(body.get("status") or "")
-                if status in {"FINISHED", "ERROR", "CANCELLED", "EXPIRED"}:
-                    text = str(body.get("result") or "").strip()
-                    break
-        except Exception as exc:
-            logger.warning("Grok board read failed: %s", type(exc).__name__)
-            return ""
-        logger.info("board_read model=grok-4.7 status=%s chars=%s", status, len(text))
-        return text
-
     def _see_with_openai(self, jpeg: bytes, previous_fen: str, expected: str = "") -> str:
         key = self.config.openai_api_key.strip()
         if not key or not jpeg:
             return ""
         prompt = _photo_prompt(previous_fen, expected)
         try:
-            response = httpx.post(
+            response = _HTTP.post(
                 "https://api.openai.com/v1/chat/completions",
                 headers={"Authorization": f"Bearer {key}"},
                 json={
@@ -579,7 +515,7 @@ class Conversation:
         model = self.config.deepseek_model.strip() or "deepseek-flash"
         prompt = _photo_prompt(previous_fen, expected)
         try:
-            response = httpx.post(
+            response = _HTTP.post(
                 f"{base}/chat/completions",
                 headers={"Authorization": f"Bearer {key}"},
                 json={
@@ -626,7 +562,7 @@ class Conversation:
         fallback = ""
         for model in models:
             try:
-                response = httpx.post(
+                response = _HTTP.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                     params={"key": key},
                     json={

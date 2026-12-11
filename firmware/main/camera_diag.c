@@ -14,6 +14,7 @@ static const char *TAG = "camera";
 #include "esp_camera.h"
 #include "sensor.h"
 static bool s_inited;
+static camera_fb_t *s_active_fb;
 
 static framesize_t camera_frame_size(void) {
     if (strcmp(BOARD_CAMERA_FRAME_SIZE, "QQVGA") == 0) return FRAMESIZE_QQVGA;
@@ -39,7 +40,6 @@ esp_err_t camera_capture_jpeg(uint8_t **out, size_t *length) {
         framesize_t frame_size = camera_frame_size();
         if (frame_size == FRAMESIZE_INVALID) return ESP_ERR_INVALID_STATE;
         pixformat_t pixel_format = PIXFORMAT_JPEG;
-        if (strcmp(BOARD_CAMERA_PIXEL_FORMAT, "RGB565") == 0) pixel_format = PIXFORMAT_RGB565;
         camera_config_t config = {
             .pin_pwdn = BOARD_CAMERA_PIN_PWDN,
             .pin_reset = BOARD_CAMERA_PIN_RESET,
@@ -81,21 +81,29 @@ esp_err_t camera_capture_jpeg(uint8_t **out, size_t *length) {
             sensor->set_brightness(sensor, 1);
         }
     }
+    if (s_active_fb != NULL) {
+        esp_camera_fb_return(s_active_fb);
+        s_active_fb = NULL;
+    }
     camera_fb_t *frame = esp_camera_fb_get();
     if (frame == NULL) return ESP_FAIL;
-    uint8_t *copy = malloc(frame->len);
-    if (copy == NULL) {
-        esp_camera_fb_return(frame);
-        return ESP_ERR_NO_MEM;
-    }
-    memcpy(copy, frame->buf, frame->len);
+    /* Zero-copy handoff: caller returns the DMA/PSRAM buffer via camera_release(). */
+    s_active_fb = frame;
     *length = frame->len;
-    *out = copy;
-    esp_camera_fb_return(frame);
+    *out = frame->buf;
     return ESP_OK;
 #else
     return ESP_ERR_NOT_SUPPORTED;
 #endif
 }
 
-void camera_release(uint8_t *buffer) { free(buffer); }
+void camera_release(uint8_t *buffer) {
+#if BOARD_CAMERA_ENABLE_DVP
+    if (s_active_fb != NULL && buffer == s_active_fb->buf) {
+        esp_camera_fb_return(s_active_fb);
+        s_active_fb = NULL;
+        return;
+    }
+#endif
+    free(buffer);
+}

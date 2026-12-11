@@ -164,10 +164,13 @@ class Engine:
 
     def _configure_strength(self, difficulty: str) -> None:
         assert self._engine is not None
+        if getattr(self, "_configured_mode", None) == ("play", difficulty):
+            return
         level = self.config.level(difficulty)
         if self._elo_ok:
             try:
                 self._engine.configure({"UCI_LimitStrength": True, "UCI_Elo": int(level.elo)})
+                self._configured_mode = ("play", difficulty)
                 return
             except Exception:
                 self._elo_ok = False
@@ -178,6 +181,7 @@ class Engine:
         self._engine.configure(
             {"UCI_LimitStrength": False, "Skill Level": SKILL_FOR_LEVEL[difficulty]}
         )
+        self._configured_mode = ("play", difficulty)
 
     def _stockfish_move(self, board: chess.Board, difficulty: str) -> chess.Move:
         assert self._engine is not None
@@ -192,7 +196,9 @@ class Engine:
 
     def _stockfish_analysis(self, board: chess.Board, multipv: int) -> list[AnalysisLine]:
         assert self._engine is not None
-        self._engine.configure({"UCI_LimitStrength": False, "Skill Level": 20})
+        if getattr(self, "_configured_mode", None) != ("analysis",):
+            self._engine.configure({"UCI_LimitStrength": False, "Skill Level": 20})
+            self._configured_mode = ("analysis",)
         limit = chess.engine.Limit(
             time=max(self.config.analysis_movetime_ms, 50) / 1000,
             depth=self.config.analysis_depth,

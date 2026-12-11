@@ -25,6 +25,7 @@ logging.getLogger("websockets").setLevel(logging.WARNING)
 
 _VOICE_CACHE: dict[str, tuple[bytes, int]] = {}
 _VOICE_CACHE_LOCK = threading.Lock()
+_HTTP = httpx.Client(limits=httpx.Limits(max_keepalive_connections=10, max_connections=20))
 _LIVE_MODEL = "models/gemini-3.8-live"
 
 
@@ -280,7 +281,7 @@ def _deepseek_voice(config: AppConfig, text: str) -> bytes | None:
     base = config.deepseek_base_url.rstrip("/")
     voice = (getattr(config, "deepseek_voice", "") or "tide").strip()
     try:
-        response = httpx.post(
+        response = _HTTP.post(
             f"{base}/v1/tools/tts",
             headers={"Authorization": f"Bearer {key}"},
             json={
@@ -305,7 +306,7 @@ def _openai_voice(config: AppConfig, text: str) -> bytes | None:
     if not key:
         return None
     try:
-        response = httpx.post(
+        response = _HTTP.post(
             "https://api.openai.com/v1/audio/speech",
             headers={"Authorization": f"Bearer {key}"},
             json={
@@ -405,7 +406,7 @@ def _gemini_voice(config: AppConfig, text: str) -> bytes | None:
     voice = getattr(config, "gemini_voice", "") or "Fenrir"
     model = "gemini-3.1-flash-tts-preview"
     try:
-        response = httpx.post(
+        response = _HTTP.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
             params={"key": key},
             json={
@@ -449,41 +450,18 @@ def _gemini_voice(config: AppConfig, text: str) -> bytes | None:
     return buffer.getvalue()
 
 
-def synthesize(config: AppConfig, text: str) -> bytes | None:
-    if not text.strip():
-        return None
-    parts: list[bytes] = []
-    rate = 24000
-
-    def on_chunk(chunk: bytes, sample_rate: int) -> None:
-        nonlocal rate
-        parts.append(chunk)
-        rate = sample_rate
-
-    speak(config, text, threading.Event(), on_chunk)
-    if not parts:
-        return None
-    return _wav_from_pcm(b"".join(parts), rate)
-
-
 def tone_wav(frequency: float = 440.0, seconds: float = 0.5, rate: int = 16000) -> bytes:
     import io
-    import math
-    import struct
+
+    import numpy as np
 
     count = int(rate * seconds)
-    samples = []
-    for index in range(count):
-        value = int(12000 * math.sin(2 * math.pi * frequency * index / rate))
-        samples.append(struct.pack("<h", value))
+    t = np.arange(count, dtype=np.float32) / rate
+    pcm = (12000.0 * np.sin(2.0 * np.pi * frequency * t)).astype("<i2").tobytes()
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as handle:
         handle.setnchannels(1)
         handle.setsampwidth(2)
         handle.setframerate(rate)
-        handle.writeframes(b"".join(samples))
+        handle.writeframes(pcm)
     return buffer.getvalue()
-
-
-def which_tool(name: str) -> str:
-    return shutil.which(name) or ""

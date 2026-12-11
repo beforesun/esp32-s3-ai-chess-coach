@@ -20,7 +20,7 @@ from chess_coach.device.bridge import DeviceBridge
 from chess_coach.game.engine import Engine
 from chess_coach.game.session import CoachSession
 from chess_coach.llm.conversation import Conversation
-from chess_coach.speech.local_speech import board_wav, speech_status, synthesize, tone_wav, transcribe
+from chess_coach.speech.local_speech import board_wav, speech_status, tone_wav, transcribe
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB cap to prevent OOM DoS

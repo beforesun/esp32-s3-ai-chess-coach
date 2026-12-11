@@ -1130,12 +1130,13 @@ class CoachSession:
         self.candidates = []
         self.hint_stage = 0
         self.image_aligned = from_camera
-        self._comment_after(before, move, cp_before, best_san)
-        drop = self._player_drop(before, cp_before)
+        cp_after = self.engine.evaluate_cp(self.board) if cp_before is not None else None
+        self._comment_after(before, move, cp_before, best_san, cp_after=cp_after)
+        drop = self._player_drop(before, cp_before, cp_after=cp_after)
         very_bad = self.mode == "coach" and drop >= max(300, self.config.mistake_cp * 2)
         if very_bad and not self.board.is_game_over() and self.board.turn != self.user_color:
             self._takeback_offer = True
-            self.comment = self._friendly_reaction(before, san, best_san, cp_before, ask_takeback=True)
+            self.comment = self._friendly_reaction(before, san, best_san, cp_before, ask_takeback=True, cp_after=cp_after)
             self._ask_and_listen(self.comment)
             return
         if self.board.is_game_over():
@@ -1146,9 +1147,9 @@ class CoachSession:
             return
         if self.board.turn == self.user_color:
             self.awaiting = "user"
-            self._say(self._friendly_reaction(before, san, best_san, cp_before, ask_takeback=False))
+            self._say(self._friendly_reaction(before, san, best_san, cp_before, ask_takeback=False, cp_after=cp_after))
             return
-        reaction = self._friendly_reaction(before, san, best_san, cp_before, ask_takeback=False)
+        reaction = self._friendly_reaction(before, san, best_san, cp_before, ask_takeback=False, cp_after=cp_after)
         self.comment = reaction
         self._start_ai_turn(prefix=reaction)
 
@@ -1188,11 +1189,13 @@ class CoachSession:
         self.awaiting = "ai_physical"
         self._say((spoken + " " + sentence).strip())
 
-    def _player_drop(self, before: chess.Board, cp_before: int | None) -> int:
+    def _player_drop(self, before: chess.Board, cp_before: int | None, cp_after: int | None = None) -> int:
         if cp_before is None:
             return 0
+        if cp_after is None:
+            cp_after = self.engine.evaluate_cp(self.board)
         sign = 1 if self.user_color == chess.WHITE else -1
-        return sign * (cp_before - self.engine.evaluate_cp(self.board))
+        return sign * (cp_before - cp_after)
 
     def _friendly_reaction(
         self,
@@ -1201,8 +1204,9 @@ class CoachSession:
         best_san: str,
         cp_before: int | None,
         ask_takeback: bool,
+        cp_after: int | None = None,
     ) -> str:
-        drop = self._player_drop(before, cp_before)
+        drop = self._player_drop(before, cp_before, cp_after=cp_after)
         pawns = abs(drop) / 100
         if ask_takeback:
             facts = (
@@ -1262,13 +1266,15 @@ class CoachSession:
         move: chess.Move,
         cp_before: int | None,
         best_san: str,
+        cp_after: int | None = None,
     ) -> None:
         self.comment = ""
         if self.mode != "coach" or self.comment_frequency == "off":
             return
         if cp_before is None:
             return
-        cp_after = self.engine.evaluate_cp(self.board)
+        if cp_after is None:
+            cp_after = self.engine.evaluate_cp(self.board)
         text = coach_comment(
             before,
             move,

@@ -2,23 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import chess
 import cv2
 import numpy as np
-
-
-def order_board_corners(points: np.ndarray) -> list[tuple[float, float]]:
-    """a1, h1, h8, a8, with White toward the bottom of the picture."""
-    pts = np.asarray(points, dtype=np.float32).reshape(4, 2)
-    total = pts[:, 0] + pts[:, 1]
-    difference = pts[:, 0] - pts[:, 1]
-    a8 = pts[int(np.argmin(total))]
-    h1 = pts[int(np.argmax(total))]
-    h8 = pts[int(np.argmax(difference))]
-    a1 = pts[int(np.argmin(difference))]
-    return [tuple(map(float, a1)), tuple(map(float, h1)), tuple(map(float, h8)), tuple(map(float, a8))]
 
 
 def corner_cycles(points: np.ndarray) -> list[list[tuple[float, float]]]:
@@ -159,15 +147,25 @@ class BoardCalibration:
     empty_dark: list[float] | None = None
     occupancy_threshold: float | None = None
     reference_saved: bool = False
+    _homography_key: tuple | None = field(default=None, init=False, repr=False)
+    _homography_mat: np.ndarray | None = field(default=None, init=False, repr=False)
+    _labels_key: tuple | None = field(default=None, init=False, repr=False)
+    _labels_cache: list[dict[str, float | str]] | None = field(default=None, init=False, repr=False)
 
     def homography(self) -> np.ndarray:
+        key = (tuple(tuple(pt) for pt in self.corners), self.warp_size)
+        if self._homography_key == key and self._homography_mat is not None:
+            return self._homography_mat
         src = np.array(self.corners, dtype=np.float32)
         edge = float(self.warp_size - 1)
         dst = np.array(
             [[0, edge], [edge, edge], [edge, 0], [0, 0]],
             dtype=np.float32,
         )
-        return cv2.getPerspectiveTransform(src, dst)
+        mat = cv2.getPerspectiveTransform(src, dst)
+        self._homography_key = key
+        self._homography_mat = mat
+        return mat
 
     def warp(self, image: np.ndarray) -> np.ndarray:
         matrix = self.homography()
@@ -232,19 +230,29 @@ class BoardCalibration:
         return None
 
     def label_points(self) -> list[dict[str, float | str]]:
+        key = (tuple(tuple(pt) for pt in self.corners), self.warp_size)
+        if self._labels_key == key and self._labels_cache is not None:
+            return self._labels_cache
         inverse = np.linalg.inv(self.homography())
-        labels: list[dict[str, float | str]] = []
-        for square in chess.SQUARES:
-            x0, y0, x1, y1 = square_bounds(square, self.warp_size)
-            center = np.array([[[((x0 + x1) / 2), ((y0 + y1) / 2)]]], dtype=np.float32)
-            mapped = cv2.perspectiveTransform(center, inverse)[0, 0]
-            labels.append(
-                {
-                    "square": chess.square_name(square),
-                    "x": float(mapped[0]),
-                    "y": float(mapped[1]),
-                }
-            )
+        centers = np.array(
+            [
+                [((x0 + x1) / 2), ((y0 + y1) / 2)]
+                for square in chess.SQUARES
+                for x0, y0, x1, y1 in (square_bounds(square, self.warp_size),)
+            ],
+            dtype=np.float32,
+        ).reshape(64, 1, 2)
+        mapped = cv2.perspectiveTransform(centers, inverse).reshape(64, 2)
+        labels: list[dict[str, float | str]] = [
+            {
+                "square": chess.square_name(square),
+                "x": float(mapped[i, 0]),
+                "y": float(mapped[i, 1]),
+            }
+            for i, square in enumerate(chess.SQUARES)
+        ]
+        self._labels_key = key
+        self._labels_cache = labels
         return labels
 
     def to_dict(self) -> dict:
@@ -266,20 +274,6 @@ class BoardCalibration:
         calibration.occupancy_threshold = raw.get("occupancy_threshold")
         calibration.reference_saved = bool(raw.get("reference_saved"))
         return calibration
-
-
-def _starting_agreement(calibration: BoardCalibration, image: np.ndarray) -> int:
-    warped = calibration.warp(image)
-    start = chess.Board()
-    agreed = 0
-    for square in chess.SQUARES:
-        feature = square_feature(warped, square, calibration.warp_size)
-        seen = calibration.occupancy_of(feature, square)
-        if seen is None:
-            continue
-        if seen == (start.piece_at(square) is not None):
-            agreed += 1
-    return agreed
 
 
 def draw_overlay(image: np.ndarray, calibration: BoardCalibration) -> np.ndarray:
