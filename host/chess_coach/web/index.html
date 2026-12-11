@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chess coach</title>
+  <link rel="stylesheet" href="/static/style.css?v=5">
+</head>
+<body>
+  <header>
+    <div>
+      <div class="eyebrow">H2E Core</div>
+      <h1>Chess coach</h1>
+    </div>
+    <div id="connection">Host starting</div>
+  </header>
+  <main>
+    <section class="board-wrap">
+      <div class="board-shell">
+        <div id="board" class="board"></div>
+        <svg id="arrow" class="arrow" viewBox="0 0 100 100" preserveAspectRatio="none"></svg>
+      </div>
+    </section>
+    <section>
+      <div class="panel">
+        <p id="speech" class="speech">Press New game, then click a piece and the square it moves to.</p>
+        <div class="camera-shell">
+          <video id="video" autoplay playsinline hidden></video>
+          <img id="photo" alt="Board camera">
+          <canvas id="labels"></canvas>
+        </div>
+        <div class="controls">
+          <button id="show-camera" type="button">Take a picture</button>
+        </div>
+        <p class="hint">The picture from the board camera.</p>
+        <p class="hint">On this computer the reply is spoken here. With the board connected, you move the real pieces and the board speaks.</p>
+        <p id="comment" class="comment" hidden></p>
+        <p id="restore" class="restore" hidden></p>
+        <div id="candidates" class="candidates"></div>
+        <div id="promotion" class="choice-row" hidden></div>
+        <div class="row">
+          <select id="color">
+            <option value="white">Play white</option>
+            <option value="black">Play black</option>
+          </select>
+          <select id="difficulty">
+            <option>beginner</option>
+            <option>easy</option>
+            <option selected>medium</option>
+            <option>hard</option>
+          </select>
+          <select id="mode">
+            <option value="opponent">Opponent</option>
+            <option value="coach">Coach</option>
+          </select>
+          <select id="frequency">
+            <option value="off">Comments off</option>
+            <option value="mistakes" selected>Mistakes only</option>
+            <option value="often">Often</option>
+          </select>
+        </div>
+        <div class="controls">
+          <button class="primary" id="new-game" type="button">New game</button>
+          <button id="confirm" type="button">Confirm</button>
+          <button id="check" type="button">Check my move</button>
+          <button id="hint" type="button">Hint</button>
+          <button id="repeat" type="button">Repeat move</button>
+          <label class="volume">Volume <input id="volume" type="range" min="0" max="100" value="40"></label>
+          <button id="takeback" type="button">Take back one ply</button>
+          <button id="full-turn" type="button">Take back the turn</button>
+        </div>
+        <div class="row">
+          <input id="move-text" type="text" placeholder="Move, correction, or question" autocomplete="off">
+          <button id="send-text" type="button">Send</button>
+        </div>
+        <div class="controls">
+          <button id="ptt" type="button">Hold to talk</button>
+          <button id="save" type="button">Save</button>
+          <button id="resume" type="button">Resume latest</button>
+          <label class="hint"><input id="auto-commit" type="checkbox"> Auto-confirm camera moves</label>
+        </div>
+        <p id="status-line" class="hint"></p>
+      </div>
+      <details class="setup">
+        <summary>Camera setup and board tools</summary>
+        <h2>Camera setup</h2>
+        <p class="hint">Click the live image in order: a1, h1, h8, a8. The squares are labeled so you can check the alignment, then save a clear photo of the starting position.</p>
+        <div class="controls">
+          <button id="webcam" type="button">Use webcam</button>
+          <button id="grab" type="button">Send this frame</button>
+          <label class="hint"><input id="watch" type="checkbox"> Watch the board</label>
+          <input id="upload" type="file" accept="image/*">
+        </div>
+        <p id="corner-progress" class="hint">Corners: none yet.</p>
+        <button id="save-reference" class="primary" type="button">Save starting position</button>
+        <h2>Core diagnostics</h2>
+        <p id="device-status" class="hint">No Core has connected.</p>
+        <div class="controls">
+          <button id="diag-capture" type="button">Capture one frame</button>
+          <button id="diag-record" type="button">Record from the Core</button>
+          <button id="diag-tone" type="button">Play a test tone</button>
+        </div>
+      </details>
+    </section>
+  </main>
+  <footer id="footer">Move recognition and voice latency appear here after a frame or a recording.</footer>
+  <script src="/static/app.js?v=9"></script>
+</body>
+</html>

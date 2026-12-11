@@ -1,0 +1,1577 @@
+"""One physical game: confirmed position, pending reply, and recovery."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import logging
+import re
+import struct
+import threading
+import time
+import uuid
+from pathlib import Path
+
+import chess
+import cv2
+import numpy as np
+
+from chess_coach.config import AppConfig
+from chess_coach.device.bridge import DeviceBridge
+from chess_coach.game.commands import parse_command
+from chess_coach.game.engine import Engine
+from chess_coach.game.speech_lines import (
+    announce_move,
+    coach_comment,
+    hint_text,
+    line_summary,
+    restore_instructions,
+    result_sentence,
+)
+from chess_coach.llm.conversation import Conversation
+from chess_coach.speech.local_speech import board_wav, speak, wav_from_pcm
+from chess_coach.vision.detect import (
+    Observation,
+    SettleBuffer,
+    decide_after_reply,
+    decide_move,
+    observe_frame,
+    occupancy_matches,
+)
+from chess_coach.vision.geometry import BoardCalibration, calibrate_starting_view, draw_overlay
+from chess_coach.vision.read_board import explain_position
+
+logger = logging.getLogger("chess_coach.session")
+
+COLORS = {"white": chess.WHITE, "black": chess.BLACK}
+PROMOTION_NAMES = {
+    chess.QUEEN: "queen",
+    chess.ROOK: "rook",
+    chess.BISHOP: "bishop",
+    chess.KNIGHT: "knight",
+}
+
+
+def _words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z']+", text.lower()))
+
+
+def heard_color(text: str) -> str | None:
+    words = _words(text)
+    if "white" in words and "black" in words:
+        return None
+    if words & {"black", "dark"}:
+        return "black"
+    if words & {"white", "wight", "whyte", "wite"}:
+        return "white"
+    return None
+
+
+def heard_level(text: str) -> str | None:
+    words = _words(text)
+    found = [
+        name
+        for name, group in (
+            ("beginner", {"beginner", "begin", "beginer"}),
+            ("easy", {"easy", "easiest"}),
+            ("medium", {"medium", "middle"}),
+            ("hard", {"hard", "heart", "harder"}),
+        )
+        if words & group
+    ]
+    if len(found) != 1:
+        return None
+    return found[0]
+
+
+def heard_setup_list(text: str) -> bool:
+    """The listener sometimes repeats every choice when it did not hear a person."""
+    words = _words(text)
+    choices = {"white", "black", "beginner", "easy", "medium", "hard", "yes", "no"}
+    return len(words & choices) >= 4
+
+
+def heard_yes(text: str) -> bool:
+    words = _words(text)
+    if words & {"no", "nope"}:
+        return False
+    return bool(words & {"yes", "yeah", "yep", "yup", "sure", "start", "correct", "ok", "okay", "go"})
+
+
+@dataclass
+class CoachSession:
+    config: AppConfig
+    engine: Engine
+    conversation: Conversation
+    device: DeviceBridge = field(default_factory=DeviceBridge)
+    board: chess.Board = field(default_factory=chess.Board)
+    user_color: chess.Color = chess.WHITE
+    mode: str = "opponent"
+    difficulty: str = "medium"
+    comment_frequency: str = "mistakes"
+    history: list[str] = field(default_factory=list)
+    pending_ai: chess.Move | None = None
+    staged_user: chess.Move | None = None
+    candidates: list[chess.Move] = field(default_factory=list)
+    awaiting: str = "user"
+    button_phase: str = "idle"
+    setup_color: str = ""
+    setup_level: str = ""
+    _listen_after_speech: bool = False
+    _opening_photo: bool = False
+    _restart_after_playback: str = ""
+    _takeback_offer: bool = False
+    speech: str = "Set up the starting position, then play your move."
+    comment: str = ""
+    restore_text: str = ""
+    hint_stage: int = 0
+    last_user_before: str | None = None
+    last_user_move: chess.Move | None = None
+    last_ai_speech: str = ""
+    calibration: BoardCalibration | None = None
+    reference_image: np.ndarray | None = None
+    last_confirmed_image: np.ndarray | None = None
+    last_frame: np.ndarray | None = None
+    image_aligned: bool = False
+    settle: SettleBuffer | None = None
+    auto_commit: bool = False
+    utterance_id: int = 0
+    volume: int = 40
+    tts_wav: bytes | None = None
+    listening_paused: bool = False
+    _voice_lock: threading.Lock = field(default_factory=threading.Lock)
+    _voice_pcm: bytearray = field(default_factory=bytearray)
+    _voice_rate: int = 24000
+    _voice_done: bool = True
+    _voice_cancel: threading.Event | None = None
+    last_vision_ms: float | None = None
+    last_voice_ms: float | None = None
+    game_id: str = ""
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def __post_init__(self) -> None:
+        self.auto_commit = self.config.auto_commit
+        self.settle = SettleBuffer(self.config.settle_frames)
+        self.mode = self.config.default_mode
+        self.difficulty = self.config.default_difficulty
+        self.comment_frequency = self.config.default_comment_frequency
+        self.user_color = COLORS.get(self.config.default_user_color, chess.WHITE)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self._load_calibration()
+
+    @property
+    def data_dir(self) -> Path:
+        return Path(self.config.data_dir)
+
+    def new_game(
+        self,
+        user_color: str = "white",
+        difficulty: str = "medium",
+        mode: str = "opponent",
+        comment_frequency: str = "mistakes",
+    ) -> dict:
+        with self._lock:
+            if user_color not in COLORS or difficulty not in self.config.levels:
+                raise ValueError("Choose white or black, and a known difficulty.")
+            if mode not in {"opponent", "coach"}:
+                raise ValueError("Mode must be opponent or coach.")
+            if comment_frequency not in {"off", "mistakes", "often"}:
+                raise ValueError("Comment frequency must be off, mistakes, or often.")
+            previous = self.board.copy(stack=False)
+            self.board = chess.Board()
+            self.user_color = COLORS[user_color]
+            self.difficulty = difficulty
+            self.mode = mode
+            self.comment_frequency = comment_frequency
+            self.history = []
+            self.pending_ai = None
+            self.staged_user = None
+            self.candidates = []
+            self.comment = ""
+            self.restore_text = ""
+            self.hint_stage = 0
+            self.last_user_before = None
+            self.last_user_move = None
+            self.game_id = uuid.uuid4().hex[:8]
+            self.button_phase = "play"
+            self._listen_after_speech = False
+            self.image_aligned = self.reference_image is not None
+            self.last_confirmed_image = None if self.reference_image is None else self.reference_image.copy()
+            if self.settle:
+                self.settle.clear()
+            needs_restore = (
+                self.reference_image is not None
+                and previous.board_fen() != chess.STARTING_BOARD_FEN
+            )
+            if needs_restore:
+                self.restore_text = restore_instructions(previous, self.board)
+                self.awaiting = "restore"
+                self.image_aligned = False
+                self._say("New game. " + self.restore_text)
+            elif self.user_color == chess.BLACK:
+                self._start_ai_turn()
+            else:
+                self.awaiting = "user"
+                self._say(f"New game. You play white on {difficulty}. Your move.")
+            return self.public_state()
+
+    def stage_move(self, text: str) -> dict:
+        with self._lock:
+            self._require_user_turn()
+            parsed = self._parse_move_text(text)
+            if isinstance(parsed, list):
+                self.candidates = parsed
+                self.awaiting = "promotion"
+                self._say("Which piece did you promote to?")
+                return self.public_state()
+            self.staged_user = parsed
+            self.candidates = [parsed]
+            self._say(f"I have {self.board.san(parsed)} ready. Confirm my reading of your move.")
+            return self.public_state()
+
+    def play_move(self, text: str) -> dict:
+        """Play a move on the digital board in one step."""
+        with self._lock:
+            self._require_user_turn()
+            parsed = self._parse_move_text(text)
+            if isinstance(parsed, list):
+                self.candidates = parsed
+                self.awaiting = "promotion"
+                self._say("Which piece did you promote to?")
+                return self.public_state()
+            self._commit_user_move(parsed)
+            return self.public_state()
+
+    def confirm(self) -> dict:
+        with self._lock:
+            if self.awaiting == "restore":
+                self._finish_restore(by_camera=False)
+            elif self.awaiting == "ai_physical" and self.pending_ai is not None:
+                self._commit_ai_move()
+            elif self.awaiting == "promotion":
+                raise ValueError("Tell me which piece you promoted to.")
+            elif self.staged_user is not None:
+                self._commit_user_move(self.staged_user)
+            elif len(self.candidates) == 1 and self.awaiting == "ambiguous":
+                self._commit_user_move(self.candidates[0])
+            elif self.candidates and self.awaiting == "ambiguous":
+                raise ValueError("Choose one of the candidate moves.")
+            else:
+                raise ValueError("There is nothing waiting to confirm.")
+            return self.public_state()
+
+    def choose_candidate(self, uci: str) -> dict:
+        with self._lock:
+            move = self._uci_on_board(uci)
+            if self.awaiting not in {"ambiguous", "user", "promotion"}:
+                raise ValueError("No candidate list is open.")
+            allowed = self.candidates or list(self.board.legal_moves)
+            if move not in allowed and move not in self.board.legal_moves:
+                raise ValueError("That move is not legal in the confirmed position.")
+            if self.awaiting == "promotion" and move not in self.candidates:
+                raise ValueError("Choose one of the promotion pieces.")
+            self._commit_user_move(move)
+            return self.public_state()
+
+    def correct_move(self, text: str) -> dict:
+        with self._lock:
+            if self.pending_ai is not None or self.awaiting in {"ai_physical", "restore", "game_over"}:
+                raise ValueError("Finish the pending instruction before correcting a move.")
+            parsed = self._parse_move_text(text)
+            if isinstance(parsed, list):
+                self.candidates = parsed
+                self.awaiting = "promotion"
+                self._say("Which piece did you promote to?")
+                return self.public_state()
+            self._commit_user_move(parsed)
+            return self.public_state()
+
+    def promote(self, piece: str) -> dict:
+        with self._lock:
+            if self.awaiting != "promotion" or not self.candidates:
+                raise ValueError("No promotion is waiting.")
+            letter = piece.lower()[:1]
+            chosen = [move for move in self.candidates if move.promotion and chess.piece_symbol(move.promotion) == letter]
+            if not chosen:
+                raise ValueError("Choose queen, rook, bishop, or knight.")
+            self._commit_user_move(chosen[0])
+            return self.public_state()
+
+    def set_difficulty(self, difficulty: str) -> dict:
+        with self._lock:
+            if difficulty not in self.config.levels:
+                raise ValueError("Difficulty must be beginner, easy, medium, or hard.")
+            self.difficulty = difficulty
+            self._say(f"Difficulty is now {difficulty}.")
+            return self.public_state()
+
+    def set_mode(self, mode: str) -> dict:
+        with self._lock:
+            if mode not in {"opponent", "coach"}:
+                raise ValueError("Mode must be opponent or coach.")
+            self.mode = mode
+            if mode == "opponent":
+                self.comment = ""
+            self._say(f"Switched to {mode} mode. The position is unchanged.")
+            return self.public_state()
+
+    def set_comment_frequency(self, frequency: str) -> dict:
+        with self._lock:
+            if frequency not in {"off", "mistakes", "often"}:
+                raise ValueError("Comment frequency must be off, mistakes, or often.")
+            self.comment_frequency = frequency
+            self._say(f"Comments are set to {frequency}.")
+            return self.public_state()
+
+    def set_auto_commit(self, enabled: bool) -> dict:
+        with self._lock:
+            self.auto_commit = bool(enabled)
+            self._say("Confident camera moves will commit." if enabled else "Camera moves wait for confirmation.")
+            return self.public_state()
+
+    def hint(self) -> dict:
+        with self._lock:
+            self._say(self._hint_sentence())
+            return self.public_state()
+
+    def repeat(self) -> dict:
+        with self._lock:
+            if self.pending_ai is not None:
+                self._say(self.last_ai_speech or announce_move(self.board, self.pending_ai))
+            elif self.last_ai_speech:
+                self._say(self.last_ai_speech)
+            else:
+                self._say("I have not played a move yet.")
+            return self.public_state()
+
+    def takeback(self, plies: int) -> dict:
+        with self._lock:
+            if self.awaiting == "game_over":
+                self.awaiting = "user"
+            self._takeback_unlocked(int(plies))
+            return self.public_state()
+
+    def handle_text(self, text: str) -> dict:
+        with self._lock:
+            command = parse_command(text)
+            if command:
+                self._dispatch_locked(command, text)
+            else:
+                self._say(self._converse(text))
+            return self.public_state()
+
+    def check_move(self) -> dict:
+        with self._lock:
+            if self.last_frame is None:
+                raise ValueError("Capture a frame first.")
+            if self.config.openai_api_key.strip() or self.config.llm_provider == "gemini":
+                self._button_look(self.last_frame)
+            else:
+                self._observe_locked(self.last_frame, force=True)
+            return self.public_state()
+
+    def set_corners(self, corners: list[list[float]]) -> dict:
+        with self._lock:
+            if len(corners) != 4:
+                raise ValueError("Mark a1, then h1, then h8, then a8.")
+            points = [(float(point[0]), float(point[1])) for point in corners]
+            self.calibration = BoardCalibration(corners=points, warp_size=self.config.warp_size)
+            self._save_calibration()
+            self._say("Corners saved. The squares are labeled. Save the starting position when it looks right.")
+            return self.public_state()
+
+    def save_reference(self, image: np.ndarray) -> dict:
+        with self._lock:
+            if self.calibration is None:
+                raise ValueError("Mark the four corners and a1 first.")
+            if self.board.board_fen() != chess.STARTING_BOARD_FEN or self.pending_ai is not None:
+                raise ValueError("Start a new game from the opening position before saving the reference.")
+            self.calibration.fit_reference(image)
+            warped = self.calibration.warp(image)
+            self.reference_image = warped
+            self.last_confirmed_image = warped.copy()
+            self.last_frame = image
+            self.image_aligned = True
+            if self.settle:
+                self.settle.clear()
+            self._save_calibration()
+            image_path = self.data_dir / "reference.png"
+            cv2.imwrite(str(image_path), warped)
+            self._say("Reference saved from the starting position. You can play.")
+            return self.public_state()
+
+    def preview_frame(self, image: np.ndarray) -> dict:
+        with self._lock:
+            self.last_frame = image
+            return self.public_state()
+
+    def observe_image(self, image: np.ndarray, force: bool = False) -> dict:
+        with self._lock:
+            self._observe_locked(image, force=force)
+            return self.public_state()
+
+    def overlay_jpeg(self) -> bytes | None:
+        with self._lock:
+            if self.last_frame is None or self.calibration is None:
+                return None
+            drawn = draw_overlay(self.last_frame, self.calibration)
+            ok, encoded = cv2.imencode(".jpg", drawn)
+            if not ok:
+                return None
+            return encoded.tobytes()
+
+    def save_game(self) -> dict:
+        with self._lock:
+            payload = self._snapshot()
+            path = self.data_dir / "games" / f"{payload['id']}.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            self._say(f"Game {payload['id']} saved.")
+            state = self.public_state()
+            state["saved_id"] = payload["id"]
+            return state
+
+    def list_games(self) -> list[dict]:
+        folder = self.data_dir / "games"
+        if not folder.exists():
+            return []
+        found = []
+        for path in sorted(folder.glob("*.json"), reverse=True):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                continue
+            found.append({"id": raw.get("id", path.stem), "fen": raw.get("fen", ""), "mode": raw.get("mode", "")})
+        return found
+
+    def load_game(self, game_id: str) -> dict:
+        with self._lock:
+            path = self.data_dir / "games" / f"{game_id}.json"
+            if not path.exists():
+                raise ValueError("That saved game was not found.")
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            current = self.board.copy(stack=False)
+            if self.pending_ai is not None:
+                current.push(self.pending_ai)
+            self._apply_snapshot(raw)
+            self.restore_text = restore_instructions(current, self.board if self.pending_ai is None else self._board_after_pending())
+            target = self._board_after_pending() if self.pending_ai is not None else self.board
+            self.restore_text = restore_instructions(current, target)
+            if current.board_fen() == target.board_fen():
+                self.restore_text = ""
+                self._say(f"Resumed game {game_id}.")
+            else:
+                self.awaiting = "restore"
+                self.image_aligned = False
+                self._say("Resumed. " + self.restore_text)
+            return self.public_state()
+
+    def accept_voice(self, transcript: str, audio: bytes | None = None) -> dict:
+        started = time.perf_counter()
+        with self._lock:
+            if self.listening_paused:
+                raise ValueError("Listening is paused while a reply plays.")
+            if self._takeback_offer:
+                self._answer_takeback(transcript)
+            elif self.button_phase in {"ask_color", "ask_level"}:
+                self._take_setup_answer(transcript)
+            else:
+                self._dispatch_or_converse(transcript)
+            elapsed = (time.perf_counter() - started) * 1000
+            self.last_voice_ms = elapsed
+            logger.info("voice_reply_latency_ms=%.1f heard=%r", elapsed, transcript[:80])
+            return self.public_state()
+
+    def set_volume(self, volume: int) -> dict:
+        with self._lock:
+            self.volume = max(0, min(100, int(volume)))
+            return self.public_state()
+
+    def playback_finished(self) -> dict:
+        with self._lock:
+            self.listening_paused = False
+            self.device.play_done()
+            if self._restart_after_playback:
+                text = self._restart_after_playback
+                self._restart_after_playback = ""
+                self._ask_and_listen(text)
+                return self.public_state()
+            if self._listen_after_speech:
+                self._listen_after_speech = False
+                self.device.request_record()
+            return self.public_state()
+
+    def expects_setup_answer(self) -> bool:
+        return self.button_phase in {"ask_color", "ask_level"} or self._takeback_offer
+
+    def on_button(self, hold: bool = False) -> dict:
+        """A press with no picture. Setup speaks immediately. A game asks for a photo."""
+        with self._lock:
+            if self._takeback_offer:
+                self._ask_and_listen("Say yes to take it back, or no to keep going.")
+                return {"action": "idle"}
+            if hold:
+                return self._restart_from_button_locked()
+            if self.button_phase == "play":
+                return {"action": "capture"}
+            if self.button_phase == "idle":
+                self.button_phase = "ask_color"
+                self._ask_and_listen("Hello. Do you want to play white or black?")
+            return {"action": "idle"}
+
+    def _restart_from_button_locked(self) -> dict:
+        self.board = chess.Board()
+        self.history = []
+        self.pending_ai = None
+        self.staged_user = None
+        self.candidates = []
+        self.comment = ""
+        self.restore_text = ""
+        self.hint_stage = 0
+        self.last_user_before = None
+        self.last_user_move = None
+        self.awaiting = "user"
+        self.game_id = uuid.uuid4().hex[:8]
+        self.button_phase = "ask_color"
+        self._opening_photo = False
+        self._listen_after_speech = False
+        if self.device.playback_active or self.device.action == "play":
+            self._restart_after_playback = "New game. Do you want to play white or black?"
+            return {"action": "idle"}
+        self._ask_and_listen("New game. Do you want to play white or black?")
+        return {"action": "idle"}
+
+    def on_button_frame(self, image: np.ndarray) -> dict:
+        with self._lock:
+            if self.button_phase == "need_reference":
+                self._accept_opening_photo(image)
+            elif self.button_phase != "play":
+                if self.button_phase == "idle":
+                    self._ask_and_listen("Do you want to play white or black?")
+                    self.button_phase = "ask_color"
+            else:
+                self._button_look(image)
+            return self.public_state()
+
+    def _ask_and_listen(self, text: str) -> None:
+        self._listen_after_speech = True
+        self._say(text)
+
+    def _take_setup_answer(self, transcript: str) -> None:
+        if heard_setup_list(transcript):
+            if self.button_phase == "ask_level":
+                self._ask_and_listen("Say beginner, easy, medium, or hard.")
+            else:
+                self._ask_and_listen("Say white or black.")
+            return
+        if self.button_phase == "ask_color":
+            color = heard_color(transcript)
+            if color is None:
+                self._ask_and_listen("Say white or black.")
+                return
+            self.setup_color = color
+            self.button_phase = "ask_level"
+            self._ask_and_listen("Choose beginner, easy, medium, or hard.")
+            return
+        if self.button_phase == "ask_level":
+            level = heard_level(transcript)
+            if level is None:
+                self._ask_and_listen("Say beginner, easy, medium, or hard.")
+                return
+            self.setup_level = level
+            self._begin_button_game()
+
+    def _begin_button_game(self) -> None:
+        self.board = chess.Board()
+        self.user_color = COLORS[self.setup_color or "white"]
+        self.difficulty = self.setup_level or "medium"
+        self.mode = "coach"
+        self.comment_frequency = "often"
+        self.history = []
+        self.pending_ai = None
+        self.staged_user = None
+        self.candidates = []
+        self.comment = ""
+        self.restore_text = ""
+        self.hint_stage = 0
+        self.awaiting = "user"
+        self.image_aligned = False
+        self.game_id = uuid.uuid4().hex[:8]
+        self.button_phase = "play"
+        self._listen_after_speech = False
+        self._opening_photo = False
+        color = "white" if self.user_color == chess.WHITE else "black"
+        if self.user_color == chess.BLACK:
+            self._start_ai_turn(prefix=f"You play {color} on {self.difficulty}. ")
+            return
+        self._say(f"You play {color} on {self.difficulty}. Your move.")
+
+    def _accept_opening_photo(self, image: np.ndarray, speak: bool = True) -> None:
+        if self.config.llm_provider == "gemini":
+            self.last_frame = image
+            text = self.conversation.see_board(self._jpeg(image), self.board.fen(), self._expected_move())
+            seen = explain_position(self.board, self.pending_ai, text)
+            if seen.status == "unchanged" and self.board.board_fen() == chess.STARTING_BOARD_FEN:
+                if speak:
+                    color = "white" if self.user_color == chess.WHITE else "black"
+                    self._say(f"I see the starting position. You play {color}. Your move.")
+                return
+            if seen.status in {"unique", "reply_only", "promotion", "ambiguous"}:
+                self._apply_seen_position(text)
+                return
+            if speak:
+                self._say("I looked at the picture and could not read the pieces. Show the whole board and press again.")
+            return
+        if self.calibration is None:
+            found = calibrate_starting_view(image, self.config.warp_size)
+            if found is None:
+                if speak:
+                    self._say("I can't see the starting position. Show the whole board, then press again.")
+                return
+            self.calibration = found
+        else:
+            try:
+                self.calibration.fit_reference(image)
+            except ValueError:
+                if speak:
+                    self._say("I see the board. Set the pieces to the starting position and press again.")
+                return
+        warped = self.calibration.warp(image)
+        self.reference_image = warped
+        self.last_confirmed_image = warped.copy()
+        self.last_frame = image
+        self.image_aligned = True
+        if self.settle:
+            self.settle.clear()
+        self._save_calibration()
+        image_path = self.data_dir / "reference.png"
+        cv2.imwrite(str(image_path), warped)
+        self.button_phase = "play"
+        if not speak:
+            return
+        color = "white" if self.user_color == chess.WHITE else "black"
+        if self.user_color == chess.BLACK:
+            self._start_ai_turn(prefix=f"You play {color} on {self.difficulty}. ")
+            return
+        self.awaiting = "user"
+        self._say(f"You play {color} on {self.difficulty}. Your move.")
+
+    def _calibrate_from_picture(self, image: np.ndarray) -> bool:
+        found = calibrate_starting_view(image, self.config.warp_size)
+        if found is None:
+            self._say("I need the pieces at the start before the first move. Put the piece back and press again.")
+            return False
+        self.calibration = found
+        warped = self.calibration.warp(image)
+        self.reference_image = warped
+        self.last_confirmed_image = warped.copy()
+        self.last_frame = image
+        self.image_aligned = True
+        if self.settle:
+            self.settle.clear()
+        self._save_calibration()
+        cv2.imwrite(str(self.data_dir / "reference.png"), warped)
+        return True
+
+    def _expected_move(self) -> str:
+        if self.pending_ai is None:
+            return ""
+        return f"{chess.square_name(self.pending_ai.from_square)}-{chess.square_name(self.pending_ai.to_square)}"
+
+    def _jpeg(self, image: np.ndarray) -> bytes:
+        ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok:
+            return b""
+        return encoded.tobytes()
+
+    def _apply_seen_position(self, text: str) -> None:
+        seen = explain_position(self.board, self.pending_ai, text)
+        if seen.status == "unreadable":
+            self._say("I looked at the picture and could not read the pieces. Show the whole board and press again.")
+            return
+        if seen.status == "unchanged":
+            if self.pending_ai is not None:
+                self._say("I do not see the piece I asked for yet. Place it, then press again.")
+                return
+            if self.board.board_fen() == chess.STARTING_BOARD_FEN and not self.board.move_stack:
+                self._say("I see the starting position. Your move.")
+                return
+            self._say("I do not see a new move yet.")
+            return
+        if seen.status == "reply_only":
+            self._commit_ai_move(from_camera=True, announce=False)
+            if self.awaiting != "game_over":
+                self._say("I see my piece. Make your move, then press the button.")
+            return
+        if seen.status == "unique" and seen.move is not None:
+            if self.pending_ai is not None:
+                self._commit_ai_move(from_camera=True, announce=False)
+            if self.awaiting != "game_over":
+                self._commit_user_move(seen.move, from_camera=True)
+            return
+        if seen.status == "promotion":
+            self.candidates = seen.moves
+            self.awaiting = "promotion"
+            self._say("Which piece did you promote to?")
+            return
+        if seen.status == "ambiguous":
+            scratch = self.board.copy(stack=False)
+            if self.pending_ai is not None and self.pending_ai in scratch.legal_moves:
+                scratch.push(self.pending_ai)
+            names = ", ".join(scratch.san(move) for move in seen.moves)
+            self._say(f"I see more than one possible move: {names}.")
+            return
+        self._say("I can see the board, but that position is not one legal move from here. Press again after the pieces are settled.")
+
+    def _button_look(self, image: np.ndarray) -> None:
+        started = time.perf_counter()
+        self.last_frame = image
+        if self.config.llm_provider == "gemini":
+            text = self.conversation.see_board(self._jpeg(image), self.board.fen(), self._expected_move())
+            self._apply_seen_position(text)
+            self.last_vision_ms = (time.perf_counter() - started) * 1000
+            logger.info("vision_latency_ms=%.1f status=gemini", self.last_vision_ms)
+            return
+        if self.calibration is None or not self.calibration.reference_saved:
+            if not self._calibrate_from_picture(image):
+                self.last_vision_ms = (time.perf_counter() - started) * 1000
+                return
+        observation = observe_frame(
+            image,
+            self.calibration,
+            self.last_confirmed_image,
+            self.config,
+            settled=True,
+            large_change_ok=True,
+        )
+        if observation.status != "ok":
+            if observation.message:
+                self._say(observation.message)
+            self.last_vision_ms = (time.perf_counter() - started) * 1000
+            return
+        if self.pending_ai is not None:
+            decision = decide_after_reply(self.board, self.pending_ai, observation, self.config)
+            if decision.status == "reply_only":
+                self._adopt_frame(observation)
+                self._commit_ai_move(from_camera=True, announce=False)
+                if self.awaiting != "game_over":
+                    self._say("I see my piece. Make your move, then press the button.")
+            elif decision.status == "unique" and decision.moves:
+                self._adopt_frame(observation)
+                self._commit_ai_move(from_camera=True, announce=False)
+                if self.awaiting != "game_over":
+                    self._commit_user_move(decision.moves[0], from_camera=True)
+            elif decision.status == "promotion":
+                self._adopt_frame(observation)
+                self._commit_ai_move(from_camera=True, announce=False)
+                if self.awaiting == "game_over":
+                    self.last_vision_ms = (time.perf_counter() - started) * 1000
+                    return
+                self.candidates = decision.moves
+                self.awaiting = "promotion"
+                self._say(decision.message)
+            elif decision.status == "ambiguous":
+                scratch = self.board.copy(stack=False)
+                scratch.push(self.pending_ai)
+                names = ", ".join(scratch.san(move) for move in decision.moves)
+                self._say(f"I see more than one possible move: {names}.")
+            else:
+                self._say(decision.message or self.last_ai_speech or "Place the piece I asked for, then press the button.")
+        else:
+            decision = decide_move(self.board, observation, self.config)
+            if decision.status == "unique" and decision.moves:
+                self._adopt_frame(observation)
+                self._commit_user_move(decision.moves[0], from_camera=True)
+            elif decision.status == "promotion":
+                self.candidates = decision.moves
+                self.awaiting = "promotion"
+                self._say(decision.message)
+            elif decision.status == "unchanged":
+                self._say("I do not see a new move yet.")
+            elif decision.message:
+                self._say(decision.message)
+        self.last_vision_ms = (time.perf_counter() - started) * 1000
+        logger.info("vision_latency_ms=%.1f status=button", self.last_vision_ms)
+
+    def public_state(self) -> dict:
+        arrow_move = self.pending_ai
+        if arrow_move is None and self.board.move_stack:
+            arrow_move = self.board.peek()
+        labels = self.calibration.label_points() if self.calibration else []
+        return {
+            "fen": self.board.fen(),
+            "moves": self._san_history(),
+            "turn": "white" if self.board.turn == chess.WHITE else "black",
+            "user_color": "white" if self.user_color == chess.WHITE else "black",
+            "mode": self.mode,
+            "difficulty": self.difficulty,
+            "comment_frequency": self.comment_frequency,
+            "awaiting": self.awaiting,
+            "speech": self.speech,
+            "comment": self.comment if self.mode == "coach" else "",
+            "pending_ai": self._move_payload(self.pending_ai),
+            "staged_user": self._move_payload(self.staged_user),
+            "candidates": [self._move_payload(move) for move in self.candidates],
+            "restore_instructions": self.restore_text,
+            "arrow": None
+            if arrow_move is None
+            else {"from": chess.square_name(arrow_move.from_square), "to": chess.square_name(arrow_move.to_square)},
+            "game_over": self.board.is_game_over(),
+            "auto_commit": self.auto_commit,
+            "calibrated": self.calibration is not None,
+            "reference_saved": bool(self.calibration and self.calibration.reference_saved),
+            "labels": labels,
+            "legal": [move.uci() for move in self.board.legal_moves] if self._user_can_move() else [],
+            "engine": {"backend": self.engine.backend, "notice": self.engine.notice},
+            "llm": self.conversation.status(),
+            "device": self.device.status(),
+            "listening_paused": self.listening_paused,
+            "play_on_laptop": self._screen_play(),
+            "utterance_id": self.utterance_id,
+            "volume": self.volume,
+            "has_audio": self.tts_wav is not None,
+            "latency": {"vision_ms": self.last_vision_ms, "voice_ms": self.last_voice_ms},
+            "can_move": self._user_can_move(),
+            "game_id": self.game_id,
+        }
+
+    def _dispatch_or_converse(self, text: str) -> None:
+        command = parse_command(text)
+        if command:
+            self._dispatch_locked(command, text)
+        else:
+            self._say(self._converse(text))
+
+    def _dispatch_locked(self, command: dict, original: str) -> None:
+        action = command["action"]
+        if action == "difficulty":
+            self.difficulty = command["difficulty"]
+            self._say(f"Difficulty is now {self.difficulty}.")
+        elif action == "mode":
+            self.mode = command["mode"]
+            if self.mode == "opponent":
+                self.comment = ""
+            self._say(f"Switched to {self.mode} mode. The position is unchanged.")
+        elif action == "hint":
+            self._say(self._hint_sentence())
+        elif action == "repeat":
+            self._say(self.last_ai_speech or "I have not played a move yet.")
+        elif action == "takeback":
+            # takeback acquires the lock; call the inner path instead.
+            self._takeback_unlocked(int(command["plies"]))
+        elif action == "check":
+            if self.last_frame is None:
+                self._say("Capture a frame, then ask me to check the move.")
+            else:
+                self._observe_locked(self.last_frame, force=True)
+        elif action == "confirm":
+            try:
+                if self.awaiting == "restore":
+                    self._finish_restore(by_camera=False)
+                elif self.pending_ai is not None:
+                    self._commit_ai_move()
+                elif self.staged_user is not None:
+                    self._commit_user_move(self.staged_user)
+                elif len(self.candidates) == 1:
+                    self._commit_user_move(self.candidates[0])
+                else:
+                    self._say("There is nothing waiting to confirm.")
+            except ValueError as exc:
+                self._say(str(exc))
+        elif action == "promotion":
+            if self.awaiting != "promotion":
+                self._say("No promotion is waiting.")
+            else:
+                try:
+                    letter = command["piece"]
+                    chosen = [
+                        move
+                        for move in self.candidates
+                        if move.promotion and chess.piece_symbol(move.promotion) == letter
+                    ]
+                    if not chosen:
+                        self._say("Choose queen, rook, bishop, or knight.")
+                    else:
+                        self._commit_user_move(chosen[0])
+                except ValueError as exc:
+                    self._say(str(exc))
+        elif action == "why":
+            self._say(self._why_sentence())
+        elif action == "threat":
+            self._say(self._threat_sentence(command["side"]))
+        elif action == "what_if_pawn":
+            self._say(self._what_if_pawn())
+        elif action == "what_if":
+            self._say(self._what_if(command["move"]))
+        else:
+            self._say(self._converse(original))
+
+    def _takeback_unlocked(self, plies: int) -> None:
+        plies = 2 if plies >= 2 else 1
+        physical = self.board.copy(stack=False)
+        consumed = 0
+        if self.pending_ai is not None:
+            physical.push(self.pending_ai)
+            self.pending_ai = None
+            consumed = 1
+        remaining = plies - consumed
+        if remaining > 0 and self.board.move_stack:
+            steps = min(remaining, len(self.board.move_stack))
+            for _ in range(steps):
+                self.board.pop()
+                if self.history:
+                    self.history.pop()
+            consumed += steps
+        self.staged_user = None
+        self.candidates = []
+        self.hint_stage = 0
+        self.comment = ""
+        if consumed == 0:
+            self._say("There is no move to take back.")
+            return
+        self.restore_text = restore_instructions(physical, self.board)
+        self.awaiting = "restore"
+        self.image_aligned = False
+        prefix = "I am taking back my move. " if plies == 1 else ""
+        self._say(prefix + self.restore_text)
+
+    def _observe_locked(self, image: np.ndarray, force: bool) -> None:
+        started = time.perf_counter()
+        self.last_frame = image
+        if self.button_phase == "need_reference" or self._opening_photo:
+            quiet = self._opening_photo
+            self._opening_photo = False
+            self._accept_opening_photo(image, speak=not quiet)
+            self.last_vision_ms = (time.perf_counter() - started) * 1000
+            return "opening"
+        if self.calibration is None or not self.calibration.reference_saved:
+            self.last_vision_ms = (time.perf_counter() - started) * 1000
+            logger.info("vision_latency_ms=%.1f status=no_reference", self.last_vision_ms)
+            if force:
+                self._say("I can't see the board yet. Show the whole board, then press again.")
+            return
+        assert self.settle is not None
+        warped = self.calibration.warp(image)
+        settled = True if force else self.settle.push(warped)
+        observation = observe_frame(
+            image,
+            self.calibration,
+            self.last_confirmed_image,
+            self.config,
+            settled=settled or force,
+            large_change_ok=not self.image_aligned or self.awaiting == "restore",
+        )
+        status = observation.status
+        if observation.status in {"blur", "blocked"}:
+            self._say(observation.message)
+        elif self.awaiting == "restore":
+            status = self._observe_restore(observation)
+        elif not self.image_aligned:
+            status = self._recover_unaligned(observation, force)
+        elif self.pending_ai is not None:
+            status = self._observe_pending(observation)
+        elif self.awaiting in {"user", "ambiguous", "promotion"}:
+            status = self._observe_user_move(observation, force)
+        elapsed = (time.perf_counter() - started) * 1000
+        self.last_vision_ms = elapsed
+        logger.info("vision_latency_ms=%.1f status=%s", elapsed, status)
+
+    def _adopt_frame(self, observation: Observation) -> None:
+        if observation.warped is not None:
+            self.last_confirmed_image = observation.warped.copy()
+        self.image_aligned = True
+
+    def _moves_matching_occupancy(self, observation: Observation) -> list[chess.Move]:
+        found: list[chess.Move] = []
+        for move in self.board.legal_moves:
+            after = self.board.copy(stack=False)
+            after.push(move)
+            if occupancy_matches(after, observation.occupancy):
+                found.append(move)
+        return found
+
+    def _recover_unaligned(self, observation: Observation, force: bool) -> str:
+        if observation.status == "settling" and not force:
+            return "settling"
+        if observation.status not in {"ok", "no_baseline"} or not observation.occupancy:
+            if force and observation.message:
+                self._say(observation.message)
+            return observation.status
+        if occupancy_matches(self.board, observation.occupancy):
+            self._adopt_frame(observation)
+            return "aligned"
+        if self.pending_ai is not None:
+            after = self.board.copy(stack=False)
+            after.push(self.pending_ai)
+            if occupancy_matches(after, observation.occupancy):
+                self._adopt_frame(observation)
+                self._commit_ai_move(from_camera=True)
+                return "ai_verified"
+        if self.board.turn == self.user_color and self.awaiting in {"user", "ambiguous", "promotion"}:
+            matches = self._moves_matching_occupancy(observation)
+            promotions = [move for move in matches if move.promotion]
+            if len(promotions) > 1 and len({(move.from_square, move.to_square) for move in promotions}) == 1:
+                self.candidates = promotions
+                self.awaiting = "promotion"
+                self._say("Which piece did you promote to?")
+                return "promotion"
+            if len(matches) == 1 and self.auto_commit:
+                self._adopt_frame(observation)
+                self._commit_user_move(matches[0], from_camera=True)
+                return "committed"
+            if matches:
+                self.candidates = matches[:4]
+                self.staged_user = matches[0] if len(matches) == 1 else None
+                self.awaiting = "ambiguous"
+                names = ", ".join(self.board.san(move) for move in self.candidates)
+                self._say(f"I see {names}. Confirm the move you played.")
+                return "ambiguous"
+        if force:
+            self._say("That frame does not match the confirmed position yet.")
+        return "waiting_alignment"
+
+    def _observe_restore(self, observation: Observation) -> str:
+        if observation.status != "ok":
+            if observation.message:
+                self._say(observation.message)
+            return observation.status
+        if occupancy_matches(self.board, observation.occupancy):
+            if observation.warped is not None:
+                self.last_confirmed_image = observation.warped.copy()
+            self._finish_restore(by_camera=True)
+            return "restored"
+        self._say("The pieces are not back yet. " + self.restore_text)
+        return "restore_waiting"
+
+    def _observe_pending(self, observation: Observation) -> str:
+        if observation.status != "ok" or self.pending_ai is None:
+            if observation.message and observation.status in {"blur", "blocked", "inconsistent"}:
+                self._say(observation.message)
+            return observation.status
+        decision = decide_move(self.board, observation, self.config)
+        if decision.status == "unique" and decision.moves and decision.moves[0] == self.pending_ai:
+            if observation.warped is not None:
+                self.last_confirmed_image = observation.warped.copy()
+            self._commit_ai_move(from_camera=True)
+            return "ai_verified"
+        if decision.status == "unique" and decision.moves:
+            self._say(self._mismatch_sentence(decision.moves[0]))
+            return "mismatch"
+        if decision.status in {"ambiguous", "promotion"} and self.pending_ai not in decision.moves:
+            if decision.moves:
+                self._say(self._mismatch_sentence(decision.moves[0]))
+                return "mismatch"
+        return decision.status
+
+    def _observe_user_move(self, observation: Observation, force: bool) -> str:
+        if observation.status != "ok":
+            if force and observation.message:
+                self._say(observation.message)
+            return observation.status
+        decision = decide_move(self.board, observation, self.config)
+        if decision.status == "unchanged":
+            if force:
+                self._say("I do not see a new move yet.")
+            return "unchanged"
+        if decision.status == "inconsistent":
+            self._say(decision.message)
+            return "inconsistent"
+        if decision.status == "promotion":
+            self.candidates = decision.moves
+            self.awaiting = "promotion"
+            self._say(decision.message)
+            return "promotion"
+        if decision.status == "ambiguous" or (decision.status == "unique" and not self.auto_commit):
+            self.candidates = decision.moves
+            self.staged_user = decision.moves[0] if len(decision.moves) == 1 else None
+            self.awaiting = "ambiguous"
+            if len(decision.moves) == 1:
+                self._say(f"I see {self.board.san(decision.moves[0])}. Confirm if that is the move.")
+            else:
+                names = ", ".join(self.board.san(move) for move in decision.moves)
+                self._say(f"I see more than one possible move: {names}.")
+            return decision.status
+        if decision.status == "unique" and decision.moves:
+            if observation.warped is not None:
+                self.last_confirmed_image = observation.warped.copy()
+            self._commit_user_move(decision.moves[0], from_camera=True)
+            return "committed"
+        return decision.status
+
+    def _commit_user_move(self, move: chess.Move, from_camera: bool = False) -> None:
+        if move not in self.board.legal_moves:
+            raise ValueError("That move is not legal in the confirmed position.")
+        before = self.board.copy(stack=False)
+        cp_before = None
+        best_san = before.san(move)
+        if self.mode == "coach" and self.comment_frequency != "off":
+            lines = self.engine.analyze(before)
+            cp_before = lines[0].cp if lines else self.engine.evaluate_cp(before)
+            if lines:
+                best_san = lines[0].san
+        san = self.board.san(move)
+        self.board.push(move)
+        self.history.append(san)
+        self.last_user_before = before.fen()
+        self.last_user_move = move
+        self.staged_user = None
+        self.candidates = []
+        self.hint_stage = 0
+        self.image_aligned = from_camera
+        self._comment_after(before, move, cp_before, best_san)
+        drop = self._player_drop(before, cp_before)
+        very_bad = self.mode == "coach" and drop >= max(300, self.config.mistake_cp * 2)
+        if very_bad and not self.board.is_game_over() and self.board.turn != self.user_color:
+            self._takeback_offer = True
+            self.comment = self._friendly_reaction(before, san, best_san, cp_before, ask_takeback=True)
+            self._ask_and_listen(self.comment)
+            return
+        if self.board.is_game_over():
+            self.awaiting = "game_over"
+            self.pending_ai = None
+            spoken = f"{self.comment} " if self.mode == "coach" and self.comment else ""
+            self._say(spoken + result_sentence(self.board, self.user_color))
+            return
+        if self.board.turn == self.user_color:
+            self.awaiting = "user"
+            self._say(self._friendly_reaction(before, san, best_san, cp_before, ask_takeback=False))
+            return
+        reaction = self._friendly_reaction(before, san, best_san, cp_before, ask_takeback=False)
+        self.comment = reaction
+        self._start_ai_turn(prefix=reaction)
+
+    def _commit_ai_move(self, from_camera: bool = False, announce: bool = True) -> None:
+        if self.pending_ai is None:
+            raise ValueError("No engine move is waiting.")
+        move = self.pending_ai
+        san = self.board.san(move)
+        self.board.push(move)
+        self.history.append(san)
+        self.pending_ai = None
+        self.image_aligned = from_camera
+        if self.board.is_game_over():
+            self.awaiting = "game_over"
+            self._say(result_sentence(self.board, self.user_color))
+            return
+        self.awaiting = "user"
+        if announce:
+            self._say(f"I see {san}. Your move.")
+
+    def _start_ai_turn(self, prefix: str = "") -> None:
+        move = self.engine.choose_move(self.board, self.difficulty)
+        sentence = announce_move(self.board, move)
+        self.last_ai_speech = sentence
+        spoken = prefix
+        if self._screen_play():
+            san = self.board.san(move)
+            self.board.push(move)
+            self.history.append(san)
+            self.pending_ai = None
+            self.awaiting = "game_over" if self.board.is_game_over() else "user"
+            screen_line = sentence.replace("Move my", "I play", 1)
+            tail = result_sentence(self.board, self.user_color) if self.board.is_game_over() else "Your move."
+            self._say(f"{spoken}{screen_line} {tail}")
+            return
+        self.pending_ai = move
+        self.awaiting = "ai_physical"
+        self._say((spoken + " " + sentence).strip())
+
+    def _player_drop(self, before: chess.Board, cp_before: int | None) -> int:
+        if cp_before is None:
+            return 0
+        sign = 1 if self.user_color == chess.WHITE else -1
+        return sign * (cp_before - self.engine.evaluate_cp(self.board))
+
+    def _friendly_reaction(
+        self,
+        before: chess.Board,
+        san: str,
+        best_san: str,
+        cp_before: int | None,
+        ask_takeback: bool,
+    ) -> str:
+        drop = self._player_drop(before, cp_before)
+        pawns = abs(drop) / 100
+        if ask_takeback:
+            facts = (
+                f"The player just played {san}. It is a serious mistake, about {pawns:.1f} pawns worse. "
+                f"A stronger move was {best_san}. Ask if they want to take it back, and wait for yes or no."
+            )
+            fallback = f"{san} is a serious mistake. {best_san} was much safer. Want to take it back? Yes or no."
+        elif drop >= self.config.mistake_cp:
+            facts = (
+                f"The player just played {san}. It is a poor choice, about {pawns:.1f} pawns worse. "
+                f"A stronger move was {best_san}. Say why in plain words."
+            )
+            fallback = f"{san} leaves you worse off. {best_san} was the sturdier try."
+        else:
+            facts = (
+                f"The player just played {san}. It is a reasonable move. "
+                f"Mention it casually in fresh wording."
+            )
+            fallback = f"All right, {san}."
+        spoken = self.conversation.friendly_line(facts)
+        return spoken or fallback
+
+    def _answer_takeback(self, transcript: str) -> None:
+        words = set(re.findall(r"[a-z']+", transcript.lower()))
+        if words & {"no", "nope", "keep"}:
+            self._takeback_offer = False
+            self._start_ai_turn()
+            return
+        if words & {"yes", "yeah", "yep", "undo"} or "take it back" in transcript.lower():
+            self._takeback_offer = False
+            if self.board.move_stack:
+                self.board.pop()
+            if self.history:
+                self.history.pop()
+            self.awaiting = "user"
+            self.pending_ai = None
+            self._say("Okay. Put the piece back. Your move.")
+            return
+        self._ask_and_listen("Say yes to take it back, or no to keep going.")
+
+    def _finish_restore(self, by_camera: bool) -> None:
+        self.restore_text = ""
+        self.image_aligned = by_camera
+        if self.board.is_game_over():
+            self.awaiting = "game_over"
+            self._say(result_sentence(self.board, self.user_color))
+            return
+        if self.board.turn != self.user_color:
+            self._start_ai_turn(prefix="The position is restored. ")
+            return
+        self.awaiting = "user"
+        self._say("The position is restored. Your move.")
+
+    def _comment_after(
+        self,
+        before: chess.Board,
+        move: chess.Move,
+        cp_before: int | None,
+        best_san: str,
+    ) -> None:
+        self.comment = ""
+        if self.mode != "coach" or self.comment_frequency == "off":
+            return
+        if cp_before is None:
+            return
+        cp_after = self.engine.evaluate_cp(self.board)
+        text = coach_comment(
+            before,
+            move,
+            cp_before,
+            cp_after,
+            best_san,
+            self.comment_frequency,
+            self.config.mistake_cp,
+            self.user_color,
+        )
+        self.comment = text or ""
+
+    def _hint_sentence(self) -> str:
+        if self.board.turn != self.user_color or self.awaiting not in {"user", "ambiguous"}:
+            return "Hints wait until it is your turn and the board is settled."
+        lines = self.engine.analyze(self.board)
+        if not lines:
+            return "I do not have a suggestion in this position."
+        self.hint_stage = min(3, self.hint_stage + 1)
+        return hint_text(self.board, lines[0].move, self.hint_stage)
+
+    def _why_sentence(self) -> str:
+        if self.last_user_before is None or self.last_user_move is None:
+            return "Play a move first, and I will compare it with the engine."
+        before = chess.Board(self.last_user_before)
+        move = self.last_user_move
+        lines = self.engine.analyze(before)
+        if not lines:
+            return "I could not analyze the position before that move."
+        best = lines[0]
+        played = before.san(move)
+        if played == best.san:
+            return f"{played} matches the engine line {line_summary(before, best.pv)}."
+        after = before.copy(stack=False)
+        after.push(move)
+        reply = self.engine.analyze(after)
+        reply_text = f" The reply {reply[0].san} is the engine's idea." if reply else ""
+        return (
+            f"{played} was played instead of {best.san}. "
+            f"The engine line was {line_summary(before, best.pv)}.{reply_text}"
+        )
+
+    def _threat_sentence(self, side: str) -> str:
+        color = COLORS[side]
+        if self.board.turn == color:
+            lines = self.engine.analyze(self.board)
+            if not lines:
+                return f"I do not see a forcing move for {side}."
+            return f"{side.title()} can play {lines[0].san}. The line runs {line_summary(self.board, lines[0].pv)}."
+        lines = self.engine.analyze(self.board)
+        if lines and len(lines[0].pv) >= 2:
+            scratch = self.board.copy(stack=False)
+            first = scratch.san(lines[0].pv[0])
+            scratch.push(lines[0].pv[0])
+            second = scratch.san(lines[0].pv[1])
+            return f"In the main line, after {first}, {side.title()} can play {second}."
+        return f"I do not see an immediate threat from {side} in the engine line."
+
+    def _what_if_pawn(self) -> str:
+        captures = []
+        for move in self.board.legal_moves:
+            if not self.board.is_capture(move):
+                continue
+            if self.board.is_en_passant(move) or (
+                self.board.piece_at(move.to_square) is not None
+                and self.board.piece_at(move.to_square).piece_type == chess.PAWN
+            ):
+                captures.append(move)
+        if self.board.move_stack:
+            last = self.board.peek()
+            preferred = [move for move in captures if move.to_square == last.to_square or self.board.is_en_passant(move)]
+            if preferred:
+                captures = preferred
+        if not captures:
+            return "I do not see a legal pawn capture in this position. The game is unchanged."
+        return self._hypothetical(captures[0])
+
+    def _what_if(self, text: str) -> str:
+        if "pawn" in text and "take" in text:
+            return self._what_if_pawn()
+        try:
+            move = self.board.parse_san(text)
+        except ValueError:
+            try:
+                move = chess.Move.from_uci(text.replace(" ", ""))
+            except ValueError:
+                return "I could not find that move in this position. The game is unchanged."
+            if move not in self.board.legal_moves:
+                return "That move is not legal here. The game is unchanged."
+        return self._hypothetical(move)
+
+    def _hypothetical(self, move: chess.Move) -> str:
+        if move not in self.board.legal_moves:
+            return "That move is not legal here. The game is unchanged."
+        scratch = self.board.copy(stack=False)
+        san = scratch.san(move)
+        scratch.push(move)
+        lines = self.engine.analyze(scratch)
+        if not lines:
+            return f"If you play {san}, the game ends. The real position is unchanged."
+        return (
+            f"If you play {san}, the engine continues {line_summary(scratch, lines[0].pv)}. "
+            f"The evaluation is {lines[0].cp / 100:.1f} pawns for White. The real game is unchanged."
+        )
+
+    def _converse(self, question: str) -> str:
+        lines = [] if self.board.is_game_over() else self.engine.analyze(self.board)
+        cloud = self.conversation.ask(self.board, self._san_history(), question, lines)
+        if cloud:
+            return cloud
+        if lines:
+            return (
+                "I am answering from the engine. "
+                f"The main line is {line_summary(self.board, lines[0].pv)}."
+            )
+        return "I can keep playing and hinting without a language model."
+
+    def _mismatch_sentence(self, observed: chess.Move) -> str:
+        assert self.pending_ai is not None
+        wrong = self.board.copy(stack=False)
+        wrong_name = wrong.san(observed)
+        wrong.push(observed)
+        restore = restore_instructions(wrong, self.board)
+        expected = announce_move(self.board, self.pending_ai)
+        return f"That looks like {wrong_name}, which is not my move. {restore} Then {expected}"
+
+    def _parse_move_text(self, text: str) -> chess.Move | list[chess.Move]:
+        cleaned = text.strip()
+        try:
+            move = self.board.parse_san(cleaned)
+            return move
+        except ValueError:
+            pass
+        compact = cleaned.replace("-", "").lower()
+        try:
+            move = chess.Move.from_uci(cleaned.lower())
+        except ValueError:
+            move = None
+        if move is not None and move in self.board.legal_moves:
+            return move
+        if move is not None:
+            promos = [
+                legal
+                for legal in self.board.legal_moves
+                if legal.from_square == move.from_square
+                and legal.to_square == move.to_square
+                and legal.promotion
+            ]
+            if promos:
+                return promos
+        raise ValueError("That move is not legal in the confirmed position.")
+
+    def _uci_on_board(self, uci: str) -> chess.Move:
+        try:
+            move = chess.Move.from_uci(uci)
+        except ValueError as exc:
+            raise ValueError("That move could not be read.") from exc
+        if move not in self.board.legal_moves:
+            raise ValueError("That move is not legal in the confirmed position.")
+        return move
+
+    def _require_user_turn(self) -> None:
+        if self.awaiting == "game_over" or self.board.is_game_over():
+            raise ValueError("The game is over.")
+        if self.awaiting == "ai_physical":
+            raise ValueError("Place my move or confirm it before playing another.")
+        if self.awaiting == "restore":
+            raise ValueError("Restore the pieces or confirm the position first.")
+        if self.board.turn != self.user_color:
+            raise ValueError("It is not your turn.")
+
+    def _user_can_move(self) -> bool:
+        return (
+            not self.board.is_game_over()
+            and self.board.turn == self.user_color
+            and self.awaiting in {"user", "ambiguous"}
+            and self.pending_ai is None
+        )
+
+    def _move_payload(self, move: chess.Move | None) -> dict | None:
+        if move is None:
+            return None
+        try:
+            san = self.board.san(move) if move in self.board.legal_moves else move.uci()
+        except ValueError:
+            san = move.uci()
+        return {
+            "uci": move.uci(),
+            "san": san,
+            "from": chess.square_name(move.from_square),
+            "to": chess.square_name(move.to_square),
+            "promotion": PROMOTION_NAMES.get(move.promotion) if move.promotion else None,
+        }
+
+    def _san_history(self) -> list[str]:
+        scratch = chess.Board()
+        names = []
+        for uci_or_san in self.history:
+            try:
+                move = scratch.parse_san(uci_or_san)
+            except ValueError:
+                move = chess.Move.from_uci(uci_or_san)
+            names.append(scratch.san(move))
+            scratch.push(move)
+        return names
+
+    def _screen_play(self) -> bool:
+        return not self.device.status()["connected"]
+
+    def voice_pcm(self, utterance: int, offset: int) -> bytes:
+        """PCM for one spoken line. Flag 0 means more is coming, 1 is done, 2 is an old line."""
+        with self._voice_lock:
+            if utterance != self.utterance_id:
+                return struct.pack("<IBB", 24000, 2, 0)
+            start = max(0, offset)
+            chunk = bytes(self._voice_pcm[start:])
+            flag = 1 if self._voice_done else 0
+            rate = self._voice_rate or 24000
+        return struct.pack("<IBB", rate, flag, 0) + chunk
+
+    def _say(self, text: str) -> None:
+        self.speech = text
+        if self._voice_cancel is not None:
+            self._voice_cancel.set()
+        self.utterance_id += 1
+        utterance = self.utterance_id
+        cancel = threading.Event()
+        self._voice_cancel = cancel
+        with self._voice_lock:
+            self._voice_pcm = bytearray()
+            self._voice_rate = 24000
+            self._voice_done = False
+            self.tts_wav = None
+        self.listening_paused = not self._screen_play()
+        started = time.perf_counter()
+
+        def on_chunk(chunk: bytes, rate: int) -> None:
+            if cancel.is_set():
+                return
+            with self._voice_lock:
+                if self.utterance_id != utterance:
+                    return
+                self._voice_rate = rate
+                self._voice_pcm.extend(chunk)
+
+        def work() -> None:
+            speak(self.config, text, cancel, on_chunk)
+            wav = None
+            with self._voice_lock:
+                if self.utterance_id != utterance:
+                    return
+                self._voice_done = True
+                if self._voice_pcm:
+                    wav = wav_from_pcm(bytes(self._voice_pcm), self._voice_rate)
+                    self.tts_wav = wav
+            self.last_voice_ms = (time.perf_counter() - started) * 1000
+            if wav is not None and not self._screen_play():
+                self.listening_paused = True
+                self.device.queue_play(board_wav(wav, self.volume / 100))
+
+        threading.Thread(target=work, name="coach-voice", daemon=True).start()
+
+    def _board_after_pending(self) -> chess.Board:
+        board = self.board.copy(stack=False)
+        if self.pending_ai is not None:
+            board.push(self.pending_ai)
+        return board
+
+    def _snapshot(self) -> dict:
+        return {
+            "id": self.game_id or uuid.uuid4().hex[:8],
+            "fen": self.board.fen(),
+            "history": self.history,
+            "user_color": "white" if self.user_color == chess.WHITE else "black",
+            "mode": self.mode,
+            "difficulty": self.difficulty,
+            "comment_frequency": self.comment_frequency,
+            "pending_ai": None if self.pending_ai is None else self.pending_ai.uci(),
+            "awaiting": self.awaiting,
+        }
+
+    def _apply_snapshot(self, raw: dict) -> None:
+        self.board = chess.Board(raw["fen"])
+        self.history = list(raw.get("history") or [])
+        self.user_color = COLORS[raw.get("user_color", "white")]
+        self.mode = raw.get("mode", "opponent")
+        self.difficulty = raw.get("difficulty", "medium")
+        self.comment_frequency = raw.get("comment_frequency", "mistakes")
+        pending = raw.get("pending_ai")
+        self.pending_ai = chess.Move.from_uci(pending) if pending else None
+        self.awaiting = "ai_physical" if self.pending_ai is not None else "user"
+        self.staged_user = None
+        self.candidates = []
+        self.game_id = raw.get("id") or self.game_id
+        self.image_aligned = False
+
+    def _save_calibration(self) -> None:
+        if self.calibration is None:
+            return
+        path = self.data_dir / "calibration.json"
+        path.write_text(json.dumps(self.calibration.to_dict()), encoding="utf-8")
+
+    def _load_calibration(self) -> None:
+        path = self.data_dir / "calibration.json"
+        if not path.exists():
+            return
+        try:
+            self.calibration = BoardCalibration.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        except (json.JSONDecodeError, KeyError, ValueError):
+            logger.warning("Saved calibration could not be read")
+            return
+        image_path = self.data_dir / "reference.png"
+        if image_path.exists():
+            image = cv2.imread(str(image_path))
+            if image is not None:
+                self.reference_image = image
+                self.last_confirmed_image = image.copy()
+                self.image_aligned = True

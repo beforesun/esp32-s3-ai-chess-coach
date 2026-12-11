@@ -1,34 +1,57 @@
-# 复制本文件为 host/config.yaml 后按需修改（config.yaml 已被 .gitignore 忽略）
+# Copy this file to host/config.yaml. Put secrets in environment variables
+# when you can. config.yaml is not part of the public archive.
 
 server:
-  host: "0.0.0.0"
+  host: 0.0.0.0
   port: 8000
 
-engine:
-  # 填入本地 Stockfish 19 可执行文件完整路径
-  stockfish_path: "stockfish-windows-x86-64.exe"
-  default_elo: 1200
+stockfish:
+  # Full path to the Stockfish executable, or empty to use stockfish on PATH.
+  # Windows example: C:\stockfish\stockfish.exe
+  # Linux example: /usr/games/stockfish
+  path: ""
+  levels:
+    beginner: {elo: 800, movetime_ms: 200}
+    easy: {elo: 1200, movetime_ms: 400}
+    medium: {elo: 1600, movetime_ms: 800}
+    hard: {elo: 2000, movetime_ms: 1500}
+  analysis:
+    depth: 12
+    multipv: 3
+    movetime_ms: 500
+  mistake_cp: 150
 
-llm:
-  # 可选: deepseek | openai | gemini | none (纯本地 OpenCV 标定检测)
-  provider: "deepseek"
-
-  # 推荐通过环境变量 DEEPSEEK_API_KEY 注入，留空即可
-  deepseek_api_key: ""
-  deepseek_base_url: "https://api.deepseek.com"
-  deepseek_model: "deepseek-flash"
-  deepseek_thinking: false
-
-  # 备用 Provider（可选）
-  openai_api_key: ""
-  openai_vision_model: "gpt-6.2-sol"
-  gemini_api_key: ""
-  gemini_model: "gemini-2.5-flash"
+vision:
+  auto_commit: false
+  settle_frames: 3
+  blur_variance_min: 35
+  change_threshold: 0.08
+  score_margin: 3
+  min_score: 10
+  max_changed_squares: 8
+  warp_size: 400
 
 speech:
-  # 可选: deepseek | openai | gemini | piper
-  tts_provider: "deepseek"
-  # DeepSeek TTS 音色: tide (男声) / stella (女声)
-  deepseek_tts_voice: "tide"
-  # 可选: deepseek | openai | whisper_cpp
-  stt_provider: "deepseek"
+  whisper_bin: ""
+  whisper_model: ""
+  piper_bin: ""
+  piper_model: ""
+
+llm:
+  # gemini selects the cloud board reader used by the physical button.
+  # That reader calls OpenAI first. Gemini is used only when OpenAI returns nothing.
+  # Set provider to none to use the local OpenCV detector instead.
+  provider: gemini
+  openai_vision_model: "gpt-6.2-sol"
+  ollama_url: http://127.0.0.1:11434
+  ollama_model: ""
+  gemini_model: "gemini-3.5-flash-lite"
+  gemini_api_key: ""
+  cursor_api_key: ""
+  openai_api_key: ""
+
+game:
+  default_mode: opponent
+  default_difficulty: medium
+  default_user_color: white
+  default_comment_frequency: mistakes

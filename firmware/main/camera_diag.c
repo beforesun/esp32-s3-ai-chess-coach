@@ -1,0 +1,101 @@
+#include "camera_diag.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "esp_log.h"
+
+#include "board_config.h"
+#include "board_status.h"
+
+static const char *TAG = "camera";
+
+#if BOARD_CAMERA_ENABLE_DVP
+#include "esp_camera.h"
+#include "sensor.h"
+static bool s_inited;
+
+static framesize_t camera_frame_size(void) {
+    if (strcmp(BOARD_CAMERA_FRAME_SIZE, "QQVGA") == 0) return FRAMESIZE_QQVGA;
+    if (strcmp(BOARD_CAMERA_FRAME_SIZE, "QVGA") == 0) return FRAMESIZE_QVGA;
+    if (strcmp(BOARD_CAMERA_FRAME_SIZE, "VGA") == 0) return FRAMESIZE_VGA;
+    if (strcmp(BOARD_CAMERA_FRAME_SIZE, "SVGA") == 0) return FRAMESIZE_SVGA;
+    if (strcmp(BOARD_CAMERA_FRAME_SIZE, "XGA") == 0) return FRAMESIZE_XGA;
+    if (strcmp(BOARD_CAMERA_FRAME_SIZE, "SXGA") == 0) return FRAMESIZE_SXGA;
+    if (strcmp(BOARD_CAMERA_FRAME_SIZE, "UXGA") == 0) return FRAMESIZE_UXGA;
+    return FRAMESIZE_INVALID;
+}
+#endif
+
+esp_err_t camera_capture_jpeg(uint8_t **out, size_t *length) {
+    *out = NULL;
+    *length = 0;
+    if (!board_camera_ready()) {
+        ESP_LOGW(TAG, "%s", board_camera_reason());
+        return ESP_ERR_INVALID_STATE;
+    }
+#if BOARD_CAMERA_ENABLE_DVP
+    if (!s_inited) {
+        framesize_t frame_size = camera_frame_size();
+        if (frame_size == FRAMESIZE_INVALID) return ESP_ERR_INVALID_STATE;
+        pixformat_t pixel_format = PIXFORMAT_JPEG;
+        if (strcmp(BOARD_CAMERA_PIXEL_FORMAT, "RGB565") == 0) pixel_format = PIXFORMAT_RGB565;
+        camera_config_t config = {
+            .pin_pwdn = BOARD_CAMERA_PIN_PWDN,
+            .pin_reset = BOARD_CAMERA_PIN_RESET,
+            .pin_xclk = BOARD_CAMERA_PIN_XCLK,
+            .pin_sccb_sda = BOARD_CAMERA_PIN_SDA,
+            .pin_sccb_scl = BOARD_CAMERA_PIN_SCL,
+            .pin_d7 = BOARD_CAMERA_PIN_D7,
+            .pin_d6 = BOARD_CAMERA_PIN_D6,
+            .pin_d5 = BOARD_CAMERA_PIN_D5,
+            .pin_d4 = BOARD_CAMERA_PIN_D4,
+            .pin_d3 = BOARD_CAMERA_PIN_D3,
+            .pin_d2 = BOARD_CAMERA_PIN_D2,
+            .pin_d1 = BOARD_CAMERA_PIN_D1,
+            .pin_d0 = BOARD_CAMERA_PIN_D0,
+            .pin_vsync = BOARD_CAMERA_PIN_VSYNC,
+            .pin_href = BOARD_CAMERA_PIN_HREF,
+            .pin_pclk = BOARD_CAMERA_PIN_PCLK,
+            .xclk_freq_hz = BOARD_CAMERA_XCLK_HZ,
+            .ledc_timer = LEDC_TIMER_0,
+            .ledc_channel = LEDC_CHANNEL_0,
+            .pixel_format = pixel_format,
+            .frame_size = frame_size,
+            .jpeg_quality = BOARD_CAMERA_JPEG_QUALITY > 0 ? BOARD_CAMERA_JPEG_QUALITY : 12,
+            .fb_count = 2,
+            .fb_location = CAMERA_FB_IN_PSRAM,
+            .grab_mode = CAMERA_GRAB_LATEST,
+        };
+        esp_err_t err = esp_camera_init(&config);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "camera init failed: %s", esp_err_to_name(err));
+            return err;
+        }
+        s_inited = true;
+        sensor_t *sensor = esp_camera_sensor_get();
+        if (sensor != NULL) {
+            sensor->set_gainceiling(sensor, GAINCEILING_32X);
+            sensor->set_ae_level(sensor, 2);
+            sensor->set_aec2(sensor, 1);
+            sensor->set_brightness(sensor, 1);
+        }
+    }
+    camera_fb_t *frame = esp_camera_fb_get();
+    if (frame == NULL) return ESP_FAIL;
+    uint8_t *copy = malloc(frame->len);
+    if (copy == NULL) {
+        esp_camera_fb_return(frame);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(copy, frame->buf, frame->len);
+    *length = frame->len;
+    *out = copy;
+    esp_camera_fb_return(frame);
+    return ESP_OK;
+#else
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+void camera_release(uint8_t *buffer) { free(buffer); }

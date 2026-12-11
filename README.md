@@ -48,6 +48,7 @@ flowchart LR
 
 ```text
 .
+├── LICENSE                                # MIT 开源协议（含第三方组件 GPL/Apache 说明）
 ├── README.md                              # 项目总览与快速开始
 ├── bom/
 │   └── shopping_list.txt                  # 纯文本采购清单（含电商关键词）
@@ -57,23 +58,40 @@ flowchart LR
 │   ├── SOFTWARE_SETUP.md                  # 上位机部署、Stockfish 配置、成本与排错
 │   ├── DEEPSEEK_MIGRATION.md              # OpenAI -> DeepSeek 后端代码改造指南
 │   └── FIRMWARE_BREADBOARD_PATCH.md       # 去 MCP23017 面包板固件改造指南
-├── firmware/
+├── firmware/                              # ESP-IDF 固件（已集成免 MCP23017 面包板补丁）
 │   └── main/
-│       └── wifi_secrets.example.h         # 固件 Wi-Fi 配置模板
-└── host/
-    └── config.example.yaml                # 上位机 DeepSeek + Stockfish 配置模板
+│       ├── audio_diag.c                   # 已改写为 GPIO21 按键 + GPIO47 功放使能
+│       ├── board_config.h                 # 已适配免 MCP23017 引脚配置
+│       ├── wifi_secrets.example.h         # Wi-Fi 配置模板（复制为 wifi_secrets.h 使用）
+│       └── ...
+└── host/                                  # Python FastAPI 上位机 + Web 镜像页 + 单元测试
+    ├── chess_coach/                       # 核心状态机、Stockfish 引擎、视觉与语音模块
+    ├── fixtures/                          # 视觉测试样图
+    ├── tests/                             # pytest 自动化测试套件
+    ├── config.example.yaml                # 配置文件模板（复制为 config.yaml 使用）
+    └── requirements.txt                   # Python 依赖列表
 ```
 
-> **源码集成说明**：本仓库当前提供完整的硬件/软件改造文档与配置模板。将上游 `H2E_AI_Chess_Coach` 工程的 `firmware/` 与 `host/` 代码放入对应目录，按 [docs/FIRMWARE_BREADBOARD_PATCH.md](docs/FIRMWARE_BREADBOARD_PATCH.md) 与 [docs/DEEPSEEK_MIGRATION.md](docs/DEEPSEEK_MIGRATION.md) 应用改造即可编译运行。
+> **当前代码状态**：
+> - `firmware/` 已完整应用**免 MCP23017 面包板固件补丁**（`GPIO21` 按键输入 + `GPIO47` 功放使能），可直接用 ESP-IDF 编译烧录。
+> - `host/` 当前为上游 OpenAI / Gemini / 本地 OpenCV 完整源码及测试套件；如需切换至 DeepSeek API，可按 [docs/DEEPSEEK_MIGRATION.md](docs/DEEPSEEK_MIGRATION.md) 应用改造或覆盖 DeepSeek 补丁。
 
 ---
 
 ## 快速开始
 
 1. **采购与接线**：参照 [docs/BOM.md](docs/BOM.md) 备齐模块，按 [docs/HARDWARE.md](docs/HARDWARE.md) 完成面包板接线（注意 **USB-C 必须插 UART 口**，且 **GPIO3 接 100kΩ 下拉电阻**）。
-2. **部署上位机**：参照 [docs/SOFTWARE_SETUP.md](docs/SOFTWARE_SETUP.md) 配置 Python 3.13 环境与本地 Stockfish 19，复制 `host/config.example.yaml` 为 `host/config.yaml` 并设置 `DEEPSEEK_API_KEY`。
-3. **烧录固件**：复制 `firmware/main/wifi_secrets.example.h` 为 `firmware/main/wifi_secrets.h` 填入 Wi-Fi 信息，确认开发板 Flash 容量（N16R8 为 16MB，N8R8 需改为 8MB），执行：
+2. **部署上位机**：
    ```bash
+   cd host
+   python -m venv .venv
+   .\.venv\Scripts\python -m pip install -r requirements.txt
+   copy config.example.yaml config.yaml
+   ```
+   安装本地 Stockfish 19 并将路径写入 `host/config.yaml`，设置 API Key 环境变量后运行 `pytest` 验证。
+3. **烧录固件**：复制 `firmware/main/wifi_secrets.example.h` 为 `firmware/main/wifi_secrets.h` 填入 Wi-Fi 信息，在 `board_config.h` 中填写电脑局域网 IP 并核对 Flash 容量（N16R8 为 16MB，N8R8 需改为 8MB），执行：
+   ```bash
+   cd firmware
    idf.py set-target esp32s3 && idf.py build flash
    ```
 4. **硬件单测（免 Wi-Fi）**：烧录后可通过串口先单独验证摄像头、麦克风与功放：
@@ -88,7 +106,8 @@ flowchart LR
 
 ## 路线图与欢迎改进的方向
 
-- [ ] 集成完整的 `firmware/` 与 `host/` 可直接编译源码
+- [x] 集成完整 `firmware/`（含免 MCP23017 面包板补丁）与 `host/` 双端可运行源码
+- [ ] 合并 DeepSeek API 后端补丁（`deepseek-flash` + `/v1/tools/asr` + `/v1/tools/tts`）
 - [ ] 全中文语音交互提示词与开局语音指令适配（`session.py` / `conversation.py`）
 - [ ] 本地 OpenCV 棋盘自动裁切与帧差触发，减少无效视觉 API 调用
 - [ ] 可选纯离线方案：Piper TTS + whisper.cpp STT + OpenCV 标定检测
