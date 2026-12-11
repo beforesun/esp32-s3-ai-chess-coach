@@ -74,7 +74,7 @@ flowchart LR
 
 > **当前代码状态**：
 > - `firmware/` 已完整应用**免 MCP23017 面包板固件补丁**（`GPIO21` 按键输入 + `GPIO47` 功放使能），可直接用 ESP-IDF 编译烧录。
-> - `host/` 当前为上游 OpenAI / Gemini / 本地 OpenCV 完整源码及测试套件；如需切换至 DeepSeek API，可按 [docs/DEEPSEEK_MIGRATION.md](docs/DEEPSEEK_MIGRATION.md) 应用改造或覆盖 DeepSeek 补丁。
+> - `host/` 已完整应用 **DeepSeek API 后端补丁**（`deepseek-flash` 关闭思考模式 + `/v1/tools/asr` + `/v1/tools/tts`，同时保留 OpenAI / Gemini / 本地 Piper & OpenCV 降级链路）。
 
 ---
 
@@ -88,7 +88,7 @@ flowchart LR
    .\.venv\Scripts\python -m pip install -r requirements.txt
    copy config.example.yaml config.yaml
    ```
-   安装本地 Stockfish 19 并将路径写入 `host/config.yaml`，设置 API Key 环境变量后运行 `pytest` 验证。
+   安装本地 Stockfish 19 并将路径写入 `host/config.yaml`，设置 `DEEPSEEK_API_KEY` 环境变量后运行 `pytest` 验证。
 3. **烧录固件**：复制 `firmware/main/wifi_secrets.example.h` 为 `firmware/main/wifi_secrets.h` 填入 Wi-Fi 信息，在 `board_config.h` 中填写电脑局域网 IP 并核对 Flash 容量（N16R8 为 16MB，N8R8 需改为 8MB），执行：
    ```bash
    cd firmware
@@ -107,7 +107,7 @@ flowchart LR
 ## 路线图与欢迎改进的方向
 
 - [x] 集成完整 `firmware/`（含免 MCP23017 面包板补丁）与 `host/` 双端可运行源码
-- [ ] 合并 DeepSeek API 后端补丁（`deepseek-flash` + `/v1/tools/asr` + `/v1/tools/tts`）
+- [x] 合并 DeepSeek API 后端补丁（`deepseek-flash` + `/v1/tools/asr` + `/v1/tools/tts`）
 - [ ] 全中文语音交互提示词与开局语音指令适配（`session.py` / `conversation.py`）
 - [ ] 本地 OpenCV 棋盘自动裁切与帧差触发，减少无效视觉 API 调用
 - [ ] 可选纯离线方案：Piper TTS + whisper.cpp STT + OpenCV 标定检测

@@ -38,10 +38,15 @@ speech:
   piper_model: ""
 
 llm:
-  # gemini selects the cloud board reader used by the physical button.
-  # That reader calls OpenAI first. Gemini is used only when OpenAI returns nothing.
+  # deepseek or gemini selects the cloud board reader used by the physical button.
+  # When deepseek_api_key (or DEEPSEEK_API_KEY env var) is set, DeepSeek is called first
+  # for vision, coaching text, ASR, and TTS, falling back to OpenAI and Gemini if configured.
   # Set provider to none to use the local OpenCV detector instead.
-  provider: gemini
+  provider: deepseek
+  deepseek_base_url: "https://api.deepseek.com"
+  deepseek_model: "deepseek-flash"
+  deepseek_voice: "tide"
+  deepseek_api_key: ""
   openai_vision_model: "gpt-6.2-sol"
   ollama_url: http://127.0.0.1:11434
   ollama_model: ""

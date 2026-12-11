@@ -157,6 +157,8 @@ class Conversation:
     def _model_name(self) -> str:
         if self.config.llm_provider == "ollama":
             return self.config.ollama_model
+        if self.config.llm_provider == "deepseek":
+            return self.config.deepseek_model
         if self.config.llm_provider == "gemini":
             return self.config.gemini_model
         return ""
@@ -172,6 +174,9 @@ class Conversation:
             return
         if provider == "ollama":
             self.available = self._ollama_ready()
+            return
+        if provider == "deepseek":
+            self.available = self._deepseek_ready()
             return
         if provider == "gemini":
             self.available = self._gemini_ready()
@@ -196,6 +201,35 @@ class Conversation:
             return False
         self.detail = f"Ollama model {model} is available."
         return True
+
+    def _deepseek_ready(self) -> bool:
+        key = self.config.deepseek_api_key.strip()
+        model = self.config.deepseek_model.strip() or "deepseek-flash"
+        if not key:
+            self.detail = "Set DEEPSEEK_API_KEY or llm.deepseek_api_key."
+            return False
+        self.detail = f"DeepSeek model {model} is configured."
+        return True
+
+    def _ask_deepseek(self, prompt: str) -> str:
+        base = self.config.deepseek_base_url.rstrip("/")
+        model = self.config.deepseek_model.strip() or "deepseek-flash"
+        response = httpx.post(
+            f"{base}/chat/completions",
+            headers={"Authorization": f"Bearer {self.config.deepseek_api_key.strip()}"},
+            json={
+                "model": model,
+                "thinking": {"type": "disabled"},
+                "messages": [
+                    {"role": "system", "content": SYSTEM},
+                    {"role": "user", "content": prompt},
+                ],
+                "max_tokens": 160,
+            },
+            timeout=30,
+        )
+        response.raise_for_status()
+        return str(response.json()["choices"][0]["message"].get("content") or "")
 
     def _gemini_ready(self) -> bool:
         model = self.config.gemini_model.strip()
@@ -228,6 +262,8 @@ class Conversation:
         try:
             if self.config.llm_provider == "ollama":
                 text = self._ask_ollama(prompt)
+            elif self.config.llm_provider == "deepseek":
+                text = self._ask_deepseek(prompt)
             elif self.config.llm_provider == "gemini":
                 text = self._ask_gemini(prompt)
             else:
@@ -264,6 +300,21 @@ class Conversation:
             "ask that and do not announce another move.\n"
             f"{facts}"
         )
+        if self.config.deepseek_api_key.strip():
+            base = self.config.deepseek_base_url.rstrip("/")
+            model = self.config.deepseek_model.strip() or "deepseek-flash"
+            text = self._quick_chat(
+                f"{base}/chat/completions",
+                self.config.deepseek_api_key.strip(),
+                {
+                    "model": model,
+                    "thinking": {"type": "disabled"},
+                    "messages": [{"role": "user", "content": instruction}],
+                    "max_tokens": 120,
+                },
+            )
+            if text:
+                return text
         if self.config.openai_api_key.strip():
             text = self._quick_chat(
                 "https://api.openai.com/v1/chat/completions",
@@ -328,10 +379,32 @@ class Conversation:
         """Turn a short setup answer from the board microphone into text."""
         self.ensure_checked()
         wav = _boost_quiet(wav)
+        heard = self._hear_deepseek(wav)
+        if heard:
+            return heard
         heard = self._hear_openai(wav)
         if heard:
             return heard
         return self._hear_gemini(wav)
+
+    def _hear_deepseek(self, wav: bytes) -> str:
+        key = self.config.deepseek_api_key.strip()
+        if not key:
+            return ""
+        base = self.config.deepseek_base_url.rstrip("/")
+        try:
+            response = httpx.post(
+                f"{base}/v1/tools/asr",
+                headers={"Authorization": f"Bearer {key}"},
+                files={"file": ("answer.wav", wav, "audio/wav")},
+                timeout=20,
+            )
+            response.raise_for_status()
+        except Exception as exc:
+            logger.warning("DeepSeek transcription failed: %s", type(exc).__name__)
+            return ""
+        text = str(response.json().get("text") or "").strip()
+        return "" if text.upper() == "NONE" else text
 
     def _hear_openai(self, wav: bytes) -> str:
         key = self.config.openai_api_key.strip()
@@ -493,8 +566,49 @@ class Conversation:
         logger.info("board_read model=%s chars=%s", self.config.openai_vision_model, len(text))
         return text
 
+    def _see_with_deepseek(self, jpeg: bytes, previous_fen: str, expected: str = "") -> str:
+        key = self.config.deepseek_api_key.strip()
+        if not key or not jpeg:
+            return ""
+        base = self.config.deepseek_base_url.rstrip("/")
+        model = self.config.deepseek_model.strip() or "deepseek-flash"
+        prompt = _photo_prompt(previous_fen, expected)
+        try:
+            response = httpx.post(
+                f"{base}/chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                json={
+                    "model": model,
+                    "thinking": {"type": "disabled"},
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode('ascii')}"},
+                                },
+                            ],
+                        }
+                    ],
+                    "max_tokens": 120,
+                },
+                timeout=20,
+            )
+            response.raise_for_status()
+        except Exception as exc:
+            logger.warning("DeepSeek board read failed: %s", type(exc).__name__)
+            return ""
+        text = str(response.json()["choices"][0]["message"].get("content") or "").strip()
+        logger.info("board_read model=%s chars=%s", model, len(text))
+        return text
+
     def see_board(self, jpeg: bytes, previous_fen: str = "", expected: str = "") -> str:
         """Read the piece placement from one camera photo."""
+        deepseek_text = self._see_with_deepseek(jpeg, previous_fen, expected)
+        if deepseek_text:
+            return deepseek_text
         openai_text = self._see_with_openai(jpeg, previous_fen, expected)
         if openai_text:
             return openai_text

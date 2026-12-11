@@ -268,6 +268,33 @@ async def _stream_live(
     return True
 
 
+def _deepseek_voice(config: AppConfig, text: str) -> bytes | None:
+    """One-shot speech via DeepSeek TTS (returns WAV)."""
+    key = config.deepseek_api_key.strip()
+    if not key:
+        return None
+    base = config.deepseek_base_url.rstrip("/")
+    voice = (getattr(config, "deepseek_voice", "") or "tide").strip()
+    try:
+        response = httpx.post(
+            f"{base}/v1/tools/tts",
+            headers={"Authorization": f"Bearer {key}"},
+            json={
+                "text": text,
+                "voice_id": voice,
+                "format": "wav",
+            },
+            timeout=20,
+        )
+        response.raise_for_status()
+    except Exception as exc:
+        logger.warning("DeepSeek voice failed: %s", type(exc).__name__)
+        return None
+    if not response.content.startswith(b"RIFF"):
+        return None
+    return response.content
+
+
 def _openai_voice(config: AppConfig, text: str) -> bytes | None:
     """One-shot speech. The whole clip comes back in one response."""
     key = config.openai_api_key.strip()
@@ -303,7 +330,12 @@ def speak(
     """Send spoken audio to on_chunk as it arrives. A new move cancels the previous line."""
     if not text.strip() or cancel.is_set():
         return
-    cache_key = f"ash:{text}" if config.openai_api_key.strip() else f"fenrir:{text}"
+    if config.deepseek_api_key.strip():
+        cache_key = f"deepseek:{config.deepseek_voice}:{text}"
+    elif config.openai_api_key.strip():
+        cache_key = f"ash:{text}"
+    else:
+        cache_key = f"fenrir:{text}"
     cached = _VOICE_CACHE.get(cache_key)
     if cached is not None:
         on_chunk(cached[0], cached[1])
@@ -319,11 +351,17 @@ def speak(
         on_chunk(chunk, rate)
 
     produced = False
-    spoken = _openai_voice(config, text)
+    spoken = _deepseek_voice(config, text)
     if spoken and not cancel.is_set():
         pcm, rate = _pcm_from_wav(spoken)
         forward(pcm, rate)
         produced = bool(pcm)
+    if not produced and not cancel.is_set():
+        spoken = _openai_voice(config, text)
+        if spoken and not cancel.is_set():
+            pcm, rate = _pcm_from_wav(spoken)
+            forward(pcm, rate)
+            produced = bool(pcm)
     if not produced and not cancel.is_set():
         produced = asyncio.run(_stream_live(config, text, cancel, forward))
     if not produced and not cancel.is_set():

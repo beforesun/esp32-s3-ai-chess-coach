@@ -364,7 +364,7 @@ class CoachSession:
         with self._lock:
             if self.last_frame is None:
                 raise ValueError("Capture a frame first.")
-            if self.config.openai_api_key.strip() or self.config.llm_provider == "gemini":
+            if self.config.deepseek_api_key.strip() or self.config.openai_api_key.strip() or self.config.llm_provider in {"gemini", "deepseek"}:
                 self._button_look(self.last_frame)
             else:
                 self._observe_locked(self.last_frame, force=True)
@@ -607,7 +607,7 @@ class CoachSession:
         self._say(f"You play {color} on {self.difficulty}. Your move.")
 
     def _accept_opening_photo(self, image: np.ndarray, speak: bool = True) -> None:
-        if self.config.llm_provider == "gemini":
+        if self.config.llm_provider in {"gemini", "deepseek"}:
             self.last_frame = image
             text = self.conversation.see_board(self._jpeg(image), self.board.fen(), self._expected_move())
             seen = explain_position(self.board, self.pending_ai, text)
@@ -726,7 +726,7 @@ class CoachSession:
     def _button_look(self, image: np.ndarray) -> None:
         started = time.perf_counter()
         self.last_frame = image
-        if self.config.llm_provider == "gemini":
+        if self.config.llm_provider in {"gemini", "deepseek"}:
             text = self.conversation.see_board(self._jpeg(image), self.board.fen(), self._expected_move())
             self._apply_seen_position(text)
             self.last_vision_ms = (time.perf_counter() - started) * 1000
