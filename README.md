@@ -112,13 +112,11 @@ docker compose up -d --build   # 一键启动后台
 ---
 
 ### 第四步：给硬件盒子写入程序 & 手机配网
-安装好乐鑫官方工具 [ESP-IDF](https://docs.espressif.com/projects/esp-idf/zh_CN/latest/esp32s3/get-started/) 后，直接烧录即可（**不用再手动改代码里的 Wi-Fi 密码或服务器 IP**）：
+**不用自己装复杂的 C 语言编译环境**——本仓库已配置 GitHub Actions 自动编译（提供 **N16R8 16MB** 和 **N8R8 8MB** 两个单文件 `.bin` 固件包）：
 
-1. **一键编译并烧录**（用数据线连接开发板 **UART 口**；若买的是 8MB Flash 的 N8R8 开发板，先在 `firmware/main/board_config.h` 将 `BOARD_FLASH_SIZE_MB` 改为 `8`）：
-   ```bash
-   cd firmware
-   idf.py set-target esp32s3 && idf.py build flash
-   ```
+1. **写入固件（二选一）**：
+   - **新手推荐（免装 ESP-IDF）**：在仓库的 **Actions / Releases** 下载对应开发板的单文件固件（`esp32s3-chess-coach-n16r8.bin` 或 `n8r8.bin`），用数据线连接开发板 **UART 口**，通过浏览器打开 [ESP Launchpad / Espressif Web Flasher](https://espressif.github.io/esptool-js/)（或 `esptool.py write_flash 0x0 固件.bin`）一键写入 `0x0` 地址即可；
+   - **开发者本地编译**：如已安装 [ESP-IDF](https://docs.espressif.com/projects/esp-idf/zh_CN/latest/esp32s3/get-started/)，执行 `cd firmware && idf.py set-target esp32s3 && idf.py build flash`。
 2. **手机网页配网**：
    - 烧录完成后首次开机，开发板会自动发射名为 **`ChessCoach-Setup`** 的 Wi-Fi 热点；
    - 用手机连上 **`ChessCoach-Setup`**，浏览器打开 **`http://192.168.4.1`**；

@@ -1,0 +1,106 @@
+name: CI & Firmware Auto-Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  backend-tests:
+    name: Python Host Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        working-directory: host
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run regression test suite
+        working-directory: host
+        run: |
+          pytest tests/test_commands.py tests/test_phase1_fixes.py tests/test_phase2_perf.py tests/test_phase3_chinese.py tests/test_validate.py tests/test_vision.py -v
+
+  firmware-build:
+    name: Build ESP32-S3 Firmware (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.4
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: n16r8
+            flash_mb: "16"
+            flash_size: "16MB"
+          - variant: n8r8
+            flash_mb: "8"
+            flash_size: "8MB"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure Flash size for ${{ matrix.variant }}
+        if: matrix.variant == 'n8r8'
+        working-directory: firmware
+        run: |
+          sed -i 's/#define BOARD_FLASH_SIZE_MB .*/#define BOARD_FLASH_SIZE_MB 8/' main/board_config.h
+          sed -i 's/CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y/CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y/' sdkconfig.defaults
+
+      - name: Build ESP-IDF firmware
+        working-directory: firmware
+        run: |
+          . /opt/esp/idf/export.sh
+          idf.py set-target esp32s3
+          idf.py build
+
+      - name: Merge single-file ready-to-flash .bin
+        working-directory: firmware/build
+        run: |
+          . /opt/esp/idf/export.sh
+          esptool.py --chip esp32s3 merge_bin \
+            -o esp32s3-chess-coach-${{ matrix.variant }}.bin \
+            --flash_mode qio \
+            --flash_freq 80m \
+            --flash_size ${{ matrix.flash_size }} \
+            @flash_args
+          ls -lh esp32s3-chess-coach-${{ matrix.variant }}.bin
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32s3-chess-coach-${{ matrix.variant }}
+          path: firmware/build/esp32s3-chess-coach-${{ matrix.variant }}.bin
+          retention-days: 90
+
+  release-firmware:
+    name: Attach Firmware to GitHub Release
+    needs: [backend-tests, firmware-build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built firmware binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release with merged .bin files
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*.bin
