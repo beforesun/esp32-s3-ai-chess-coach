@@ -1,0 +1,23 @@
+# Secrets & local configs
+.env
+.env.*
+config.yaml
+host/config.yaml
+wifi_secrets.h
+firmware/main/wifi_secrets.h
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# ESP-IDF
+firmware/build/
+sdkconfig.old
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/

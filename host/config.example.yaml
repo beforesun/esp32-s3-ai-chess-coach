@@ -1,0 +1,34 @@
+# 复制本文件为 host/config.yaml 后按需修改（config.yaml 已被 .gitignore 忽略）
+
+server:
+  host: "0.0.0.0"
+  port: 8000
+
+engine:
+  # 填入本地 Stockfish 19 可执行文件完整路径
+  stockfish_path: "stockfish-windows-x86-64.exe"
+  default_elo: 1200
+
+llm:
+  # 可选: deepseek | openai | gemini | none (纯本地 OpenCV 标定检测)
+  provider: "deepseek"
+
+  # 推荐通过环境变量 DEEPSEEK_API_KEY 注入，留空即可
+  deepseek_api_key: ""
+  deepseek_base_url: "https://api.deepseek.com"
+  deepseek_model: "deepseek-flash"
+  deepseek_thinking: false
+
+  # 备用 Provider（可选）
+  openai_api_key: ""
+  openai_vision_model: "gpt-6.2-sol"
+  gemini_api_key: ""
+  gemini_model: "gemini-2.5-flash"
+
+speech:
+  # 可选: deepseek | openai | gemini | piper
+  tts_provider: "deepseek"
+  # DeepSeek TTS 音色: tide (男声) / stella (女声)
+  deepseek_tts_voice: "tide"
+  # 可选: deepseek | openai | whisper_cpp
+  stt_provider: "deepseek"
