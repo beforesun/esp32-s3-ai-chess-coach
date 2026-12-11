@@ -14,6 +14,7 @@
 #include "board_config.h"
 #include "board_status.h"
 #include "camera_diag.h"
+#include "runtime_config.h"
 #include "wifi_sta.h"
 
 static const char *TAG = "host";
@@ -85,13 +86,21 @@ static esp_err_t on_http(esp_http_client_event_t *event) {
 }
 
 static void join_url(char *out, size_t out_len, const char *path) {
-    snprintf(out, out_len, "%s%s", BOARD_HOST_URL, path);
+    snprintf(out, out_len, "%s%s", runtime_config_host_url(), path);
+}
+
+static void apply_auth_header(esp_http_client_handle_t client) {
+    const char *token = runtime_config_api_token();
+    if (token[0] == '\0') return;
+    char auth[160];
+    snprintf(auth, sizeof(auth), "Bearer %s", token);
+    esp_http_client_set_header(client, "Authorization", auth);
 }
 
 static esp_err_t request(const char *path, esp_http_client_method_t method, const char *content_type,
                          const uint8_t *body, size_t body_len, int timeout_ms) {
-    if (BOARD_HOST_URL[0] == '\0') return ESP_ERR_INVALID_STATE;
-    char url[192];
+    if (runtime_config_host_url()[0] == '\0') return ESP_ERR_INVALID_STATE;
+    char url[224];
     join_url(url, sizeof(url), path);
     s_response_len = 0;
     s_response[0] = '\0';
@@ -103,6 +112,7 @@ static esp_err_t request(const char *path, esp_http_client_method_t method, cons
     };
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (client == NULL) return ESP_FAIL;
+    apply_auth_header(client);
     if (content_type != NULL) esp_http_client_set_header(client, "Content-Type", content_type);
     if (body != NULL) esp_http_client_set_post_field(client, (const char *)body, (int)body_len);
     esp_err_t err = esp_http_client_perform(client);
@@ -190,7 +200,7 @@ static void play_reply(void) {
         request("/api/device/play-done", HTTP_METHOD_POST, "application/json", (const uint8_t *)"{}", 2, 8000);
         return;
     }
-    char url[192];
+    char url[224];
     join_url(url, sizeof(url), "/api/device/play");
     s_response_len = 0;
     esp_http_client_config_t config = {
@@ -205,6 +215,7 @@ static void play_reply(void) {
     for (int attempt = 0; attempt < 3; ++attempt) {
         esp_http_client_handle_t client = esp_http_client_init(&config);
         if (client == NULL) break;
+        apply_auth_header(client);
         if (esp_http_client_open(client, 0) != ESP_OK) {
             esp_http_client_cleanup(client);
             break;
@@ -268,7 +279,7 @@ void host_link_task(void *arg) {
     s_host_task = xTaskGetCurrentTaskHandle();
     xTaskCreate(button_task, "button", 4096, NULL, 4, NULL);
     while (true) {
-        if (!wifi_is_connected() || BOARD_HOST_URL[0] == '\0') {
+        if (wifi_is_ap_mode() || !wifi_is_connected() || runtime_config_host_url()[0] == '\0') {
             announced = false;
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;

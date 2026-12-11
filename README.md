@@ -111,17 +111,19 @@ docker compose up -d --build   # 一键启动后台
 
 ---
 
-### 第四步：给硬件盒子写入程序（烧录固件）
-安装好乐鑫官方工具 [ESP-IDF](https://docs.espressif.com/projects/esp-idf/zh_CN/latest/esp32s3/get-started/) 后，只需改两处配置就能烧录：
+### 第四步：给硬件盒子写入程序 & 手机配网
+安装好乐鑫官方工具 [ESP-IDF](https://docs.espressif.com/projects/esp-idf/zh_CN/latest/esp32s3/get-started/) 后，直接烧录即可（**不用再手动改代码里的 Wi-Fi 密码或服务器 IP**）：
 
-1. **填你的 Wi-Fi 密码**：复制 `firmware/main/wifi_secrets.example.h` 改名为 `firmware/main/wifi_secrets.h`，填入家里 Wi-Fi 名称和密码。
-2. **填你的后台地址**：打开 `firmware/main/board_config.h`，把 `BOARD_HOST_URL` 改成第三步里电脑的局域网 IP 或云服务器地址（如 `http://192.168.1.100:8000`）。
-   - *注意*：如果你买的是 8MB Flash（N8R8）开发板，顺手把该文件里的 `BOARD_FLASH_SIZE_MB` 改为 `8`。
-3. **一键编译并烧录**（用数据线连接开发板 **UART 口**）：
+1. **一键编译并烧录**（用数据线连接开发板 **UART 口**；若买的是 8MB Flash 的 N8R8 开发板，先在 `firmware/main/board_config.h` 将 `BOARD_FLASH_SIZE_MB` 改为 `8`）：
    ```bash
    cd firmware
    idf.py set-target esp32s3 && idf.py build flash
    ```
+2. **手机网页配网**：
+   - 烧录完成后首次开机，开发板会自动发射名为 **`ChessCoach-Setup`** 的 Wi-Fi 热点；
+   - 用手机连上 **`ChessCoach-Setup`**，浏览器打开 **`http://192.168.4.1`**；
+   - 在手机网页里填入你家的 **2.4GHz Wi-Fi 名称/密码**、**后台服务器地址**（电脑局域网 IP 或云服务器地址）以及可选的公网 **API 令牌**，点击 **“保存并重启联网”** 即可！
+   - *以后换 Wi-Fi 或切换云服务器？* 只需**按住实体按键再通电开机**，即可随时重新呼出 `ChessCoach-Setup` 手机配网页面。
 
 ---
 
@@ -163,6 +165,7 @@ docker compose up -d --build   # 一键启动后台
 - [x] DeepSeek API 后端全链路适配（视觉 + 教练 + ASR + TTS）
 - [x] 跨平台 Docker 一键部署（支持 Mac / Windows / 云服务器）
 - [x] 全中文语音交互提示词与开局语音指令适配（`session.py` / `conversation.py` / `commands.py` / `speech_lines.py`）
+- [x] 固件端手机网页配网（`ChessCoach-Setup` SoftAP + NVS 持久化 + Bearer Token 云端鉴权）
 - [ ] 本地 OpenCV 棋盘自动裁切与帧差触发，进一步提升识谱率并减少无效 API 调用
 - [ ] 可选纯离线方案：Piper TTS + whisper.cpp STT + OpenCV 标定检测
 

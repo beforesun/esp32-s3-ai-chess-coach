@@ -8,6 +8,7 @@ idf_component_register(
     SRCS
         "main.c"
         "board_status.c"
+        "runtime_config.c"
         "wifi_sta.c"
         "status_server.c"
         "host_link.c"
