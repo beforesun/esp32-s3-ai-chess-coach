@@ -17,7 +17,7 @@
 3. **根据开发板核对 Flash 容量与上位机地址**：
    ```c
    #define BOARD_FLASH_SIZE_MB 16  // 若使用 N8R8（8MB Flash）开发板，务必改为 8
-   #define BOARD_HOST_URL      "http://192.168.1.100:8000"  // 改为你的电脑局域网 IP
+   #define BOARD_HOST_URL      "http://192.168.1.100:8000"  // 改为服务端地址（局域网电脑 IP 或云服务器公网地址）
    ```
 
 ---

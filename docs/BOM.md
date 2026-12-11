@@ -32,7 +32,7 @@
 | --- | --- | --- |
 | 桌面俯拍悬臂支架 / 鹅颈手机夹 | 1 个 | 高度 40–60cm，能稳定夹持开发板垂直俯拍 64 格棋盘 |
 | 实体国际象棋棋盘与棋子 | 1 套 | 优先选哑光、少反光、黑白对比清晰的木质或磨砂塑料棋具 |
-| DeepSeek API 余额 | ¥10 起步 | 前往 [DeepSeek 开放平台](https://api-docs.deepseek.com/) 申请 Key；本地 Stockfish 19 与 Python 环境免费 |
+| DeepSeek API 余额 | ¥10 起步 | 前往 [DeepSeek 开放平台](https://api-docs.deepseek.com/) 申请 Key；自托管 Stockfish 与 Python 环境免费（可部署在本地电脑或云服务器） |
 
 ## 四、可选工具
 

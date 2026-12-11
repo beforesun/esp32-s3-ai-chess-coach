@@ -40,7 +40,7 @@ DIY AI 国际象棋教练 采购清单（免打板面包板 + USB供电 + DeepSe
 要点：选哑光、少反光、黑白对比清晰的木质或磨砂塑料棋具，提升视觉识谱准确率。
 12. DeepSeek API 余额（¥10 起步）
 地址：https://api-docs.deepseek.com/
-用途：替代 OpenAI，负责棋盘视觉（deepseek-flash）、教练点评、语音转文字（ASR）与语音合成（TTS）。本地 Stockfish 19 引擎与 Python 环境免费。
+用途：替代 OpenAI，负责棋盘视觉（deepseek-flash）、教练点评、语音转文字（ASR）与语音合成（TTS）。自托管 Stockfish 引擎与 Python 环境免费（可部署在本地电脑或云服务器）。
 
 四、可选工具
 13. 基础恒温电烙铁 + 焊锡丝 x1 套（仅当买到的 INMP441 / MAX98357A 未预焊排针时需要）

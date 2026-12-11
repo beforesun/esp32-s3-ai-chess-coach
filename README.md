@@ -1,6 +1,6 @@
 # ESP32-S3 AI Chess Coach (Breadboard + DeepSeek Edition)
 
-基于 **ESP32-S3 CAM + 本地 Stockfish 19 + DeepSeek API** 的实体国际象棋 AI 语音教练方案。
+基于 **ESP32-S3 CAM + Stockfish + DeepSeek API** 的实体国际象棋 AI 语音教练方案。
 
 本仓库在 How2Electronics 原版 [DIY AI Chess Coach](https://how2electronics.com/diy-ai-chess-coach-using-esp32-s3-cam-openai/) 基础上，针对个人低成本复刻与二次开发进行了两项核心改造：
 
@@ -20,9 +20,9 @@ flowchart LR
         BTN["轻触按键 (GPIO21 / GND)"]
     end
 
-    subgraph Host["上位机 (Python FastAPI · 同局域网)"]
+    subgraph Host["服务端 (Python FastAPI · 本地电脑或云服务器)"]
         API["FastAPI + Session 状态机"]
-        SF["Stockfish 19 (本地 UCI 引擎)"]
+        SF["Stockfish (自托管 UCI 引擎)"]
         WEB["Web 镜像与标定页"]
     end
 
@@ -39,7 +39,7 @@ flowchart LR
     API <--> Cloud
 ```
 
-- **单向主动轮询**：ESP32-S3 连入局域网 Wi-Fi 后，周期轮询上位机 `GET /api/device/pending`，按需触发拍照、录音或拉取整段 16kHz 单声道 WAV 语音播报。
+- **单向主动轮询**：ESP32-S3 连入 Wi-Fi 后，周期轮询后端服务 `GET /api/device/pending`（后端既可跑在局域网电脑，也可直接部署在云服务器），按需触发拍照、录音或拉取整段 16kHz 单声道 WAV 语音播报。
 - **半双工防回声**：麦克风（INMP441）与功放（MAX98357A）复用 I2S0 的 BCLK/WS（GPIO19/20），固件层通过互斥状态严格隔离播报与拾音。
 
 ---
@@ -97,7 +97,7 @@ docker compose up -d --build
    .\.venv\Scripts\python -m pip install -r requirements.txt   # macOS/Linux 用 ./.venv/bin/pip
    cp config.example.yaml config.yaml
    ```
-   安装本地 Stockfish（macOS 直接 `brew install stockfish`，Windows 下载后将路径写入 `host/config.yaml`），设置 `DEEPSEEK_API_KEY` 环境变量后运行：
+   安装 Stockfish（macOS 执行 `brew install stockfish`，Linux 执行 `apt install stockfish`，Windows 下载后将路径写入 `host/config.yaml`），设置 `DEEPSEEK_API_KEY` 环境变量后运行：
    ```bash
    python -m chess_coach
    ```
