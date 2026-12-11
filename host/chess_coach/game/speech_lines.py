@@ -13,15 +13,62 @@ PIECE_NAMES = {
     chess.KING: "king",
 }
 
+PIECE_NAMES_ZH = {
+    chess.PAWN: "兵",
+    chess.KNIGHT: "马",
+    chess.BISHOP: "象",
+    chess.ROOK: "车",
+    chess.QUEEN: "后",
+    chess.KING: "王",
+}
+
 COLOR_NAMES = {chess.WHITE: "white", chess.BLACK: "black"}
+COLOR_NAMES_ZH = {chess.WHITE: "白", chess.BLACK: "黑"}
 
 
-def piece_phrase(piece: chess.Piece) -> str:
+def _is_zh(lang: str) -> bool:
+    return lang.lower().startswith("zh")
+
+
+def piece_phrase(piece: chess.Piece, lang: str = "en") -> str:
+    if _is_zh(lang):
+        return f"{COLOR_NAMES_ZH[piece.color]}{PIECE_NAMES_ZH[piece.piece_type]}"
     return f"{COLOR_NAMES[piece.color]} {PIECE_NAMES[piece.piece_type]}"
 
 
-def announce_move(board: chess.Board, move: chess.Move, possessive: str = "my") -> str:
+def announce_move(board: chess.Board, move: chess.Move, possessive: str = "my", lang: str = "en") -> str:
     """Instruction for the piece the human should move for the coach."""
+    if _is_zh(lang):
+        owner = "我的" if possessive == "my" else "你的"
+        if board.is_castling(move):
+            kingside = chess.square_file(move.to_square) > chess.square_file(move.from_square)
+            side = "王翼易位" if kingside else "后翼易位"
+            rank = chess.square_rank(move.from_square)
+            rook_from = chess.square(7 if kingside else 0, rank)
+            rook_to = chess.square(5 if kingside else 3, rank)
+            return (
+                f"{side}：请把{owner}王从 {chess.square_name(move.from_square)} 移到 {chess.square_name(move.to_square)}，"
+                f"再把{owner}车从 {chess.square_name(rook_from)} 移到 {chess.square_name(rook_to)}。"
+            )
+        piece = board.piece_at(move.from_square)
+        if piece is None:
+            return "我找不到那个棋子了。"
+        name = PIECE_NAMES_ZH[piece.piece_type]
+        clause = ""
+        if board.is_en_passant(move):
+            captured = move.to_square + (-8 if board.turn == chess.WHITE else 8)
+            clause = f"，吃掉 {chess.square_name(captured)} 的过路兵"
+        elif board.is_capture(move):
+            victim = board.piece_at(move.to_square)
+            if victim is not None:
+                clause = f"，吃掉{PIECE_NAMES_ZH[victim.piece_type]}"
+        promotion = ""
+        if move.promotion:
+            promotion = f"并升变为{PIECE_NAMES_ZH[move.promotion]}"
+        return (
+            f"请把{owner}{name}从 {chess.square_name(move.from_square)} "
+            f"移到 {chess.square_name(move.to_square)}{clause}{promotion}。"
+        )
     if board.is_castling(move):
         kingside = chess.square_file(move.to_square) > chess.square_file(move.from_square)
         side = "kingside" if kingside else "queenside"
@@ -93,7 +140,20 @@ def restore_instructions(current: chess.Board, target: chess.Board) -> str:
     return " ".join(messages)
 
 
-def result_sentence(board: chess.Board, user_color: chess.Color) -> str:
+def result_sentence(board: chess.Board, user_color: chess.Color, lang: str = "en") -> str:
+    if _is_zh(lang):
+        if board.is_checkmate():
+            winner = not board.turn
+            return "将杀！恭喜你赢了！" if winner == user_color else "将杀！这局我赢了。"
+        if board.is_stalemate():
+            return "逼和，本局和棋。"
+        if board.is_insufficient_material():
+            return "子力不足，本局和棋。"
+        if board.is_repetition(3):
+            return "局面三次重复，本局和棋。"
+        if board.is_fifty_moves():
+            return "五十回合无吃子无动兵，本局和棋。"
+        return "本局结束。"
     if board.is_checkmate():
         winner = not board.turn
         if winner == user_color:
@@ -110,11 +170,36 @@ def result_sentence(board: chess.Board, user_color: chess.Color) -> str:
     return "The game is over."
 
 
-def hint_text(board: chess.Board, move: chess.Move, stage: int) -> str:
+def hint_text(board: chess.Board, move: chess.Move, stage: int, lang: str = "en") -> str:
     piece = board.piece_at(move.from_square)
-    name = PIECE_NAMES[piece.piece_type] if piece else "piece"
     origin = chess.square_name(move.from_square)
     dest = chess.square_name(move.to_square)
+    if _is_zh(lang):
+        name_zh = PIECE_NAMES_ZH[piece.piece_type] if piece else "棋子"
+        if stage <= 1:
+            if board.is_capture(move) and board.gives_check(move):
+                return "留意一步既能将军又能得子的好棋。"
+            if board.gives_check(move):
+                return "可以看看有没有将军的机会。"
+            if board.is_capture(move):
+                victim = board.piece_at(move.to_square)
+                if board.is_en_passant(move) or (victim and victim.piece_type == chess.PAWN):
+                    return "留意一下吃兵的机会。"
+                if victim:
+                    return f"可以留意吃掉对方的{PIECE_NAMES_ZH[victim.piece_type]}。"
+                return "留意一下吃子的机会。"
+            if board.is_castling(move):
+                return "先把王的安全放到第一位。"
+            file = chess.square_file(move.to_square)
+            if file <= 2:
+                return "好棋的思路在后翼。"
+            if file >= 5:
+                return "好棋的思路在王翼。"
+            return "改善一下棋子位置，争夺中心控制。"
+        if stage == 2:
+            return f"重点看看 {origin} 上的{name_zh}。"
+        return f"建议把{name_zh}从 {origin} 移到 {dest}。"
+    name = PIECE_NAMES[piece.piece_type] if piece else "piece"
     if stage <= 1:
         if board.is_capture(move) and board.gives_check(move):
             return "There is a check that also wins material."
@@ -149,6 +234,7 @@ def coach_comment(
     frequency: str,
     mistake_cp: int,
     user_color: chess.Color,
+    lang: str = "en",
 ) -> str | None:
     if frequency == "off":
         return None
@@ -157,6 +243,15 @@ def coach_comment(
     drop = sign * (cp_before - cp_after)
     same = played == best_san
     if frequency == "mistakes" and drop < mistake_cp:
+        return None
+    if _is_zh(lang):
+        if same:
+            return f"这步 {played} 和引擎首选一致，走得很精准。" if frequency == "often" else None
+        if drop >= mistake_cp:
+            pawns = abs(drop) / 100
+            return f"这步 {played} 大约亏了 {pawns:.1f} 个兵，走 {best_san} 会更稳健。"
+        if frequency == "often":
+            return f"这步 {played} 可以下，不过 {best_san} 会更有主动权。"
         return None
     if same:
         if frequency == "often":

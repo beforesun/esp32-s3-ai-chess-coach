@@ -58,11 +58,17 @@ def _words(text: str) -> set[str]:
 
 def heard_color(text: str) -> str | None:
     words = _words(text)
-    if "white" in words and "black" in words:
+    has_white = bool(words & {"white", "wight", "whyte", "wite"}) or any(
+        tok in text for tok in ("执白", "白棋", "白方", "选白", "要白")
+    )
+    has_black = bool(words & {"black", "dark"}) or any(
+        tok in text for tok in ("执黑", "黑棋", "黑方", "选黑", "要黑")
+    )
+    if has_white and has_black:
         return None
-    if words & {"black", "dark"}:
+    if has_black:
         return "black"
-    if words & {"white", "wight", "whyte", "wite"}:
+    if has_white:
         return "white"
     return None
 
@@ -71,13 +77,13 @@ def heard_level(text: str) -> str | None:
     words = _words(text)
     found = [
         name
-        for name, group in (
-            ("beginner", {"beginner", "begin", "beginer"}),
-            ("easy", {"easy", "easiest"}),
-            ("medium", {"medium", "middle"}),
-            ("hard", {"hard", "heart", "harder"}),
+        for name, group, zh_group in (
+            ("beginner", {"beginner", "begin", "beginer"}, ("新手", "入门", "初级")),
+            ("easy", {"easy", "easiest"}, ("简单",)),
+            ("medium", {"medium", "middle"}, ("中等", "普通", "中级")),
+            ("hard", {"hard", "heart", "harder"}, ("困难", "高手", "大师")),
         )
-        if words & group
+        if (words & group) or any(tok in text for tok in zh_group)
     ]
     if len(found) != 1:
         return None
@@ -93,9 +99,11 @@ def heard_setup_list(text: str) -> bool:
 
 def heard_yes(text: str) -> bool:
     words = _words(text)
-    if words & {"no", "nope"}:
+    if (words & {"no", "nope"}) or any(tok in text for tok in ("不要", "不用", "不悔", "算了", "继续")):
         return False
-    return bool(words & {"yes", "yeah", "yep", "yup", "sure", "start", "correct", "ok", "okay", "go"})
+    return bool(words & {"yes", "yeah", "yep", "yup", "sure", "start", "correct", "ok", "okay", "go"}) or any(
+        tok in text for tok in ("是的", "好的", "可以", "悔棋", "要的", "好呀", "行")
+    )
 
 
 @dataclass
@@ -1171,8 +1179,9 @@ class CoachSession:
             self._say(f"I see {san}. Your move.")
 
     def _start_ai_turn(self, prefix: str = "") -> None:
+        lang = self.config.language
         move = self.engine.choose_move(self.board, self.difficulty)
-        sentence = announce_move(self.board, move)
+        sentence = announce_move(self.board, move, lang=lang)
         self.last_ai_speech = sentence
         spoken = prefix
         if self._screen_play():
@@ -1181,8 +1190,12 @@ class CoachSession:
             self.history.append(san)
             self.pending_ai = None
             self.awaiting = "game_over" if self.board.is_game_over() else "user"
-            screen_line = sentence.replace("Move my", "I play", 1)
-            tail = result_sentence(self.board, self.user_color) if self.board.is_game_over() else "Your move."
+            if lang.lower().startswith("zh"):
+                screen_line = sentence.replace("请把我的", "我走", 1)
+                tail = result_sentence(self.board, self.user_color, lang=lang) if self.board.is_game_over() else "轮到你了。"
+            else:
+                screen_line = sentence.replace("Move my", "I play", 1)
+                tail = result_sentence(self.board, self.user_color, lang=lang) if self.board.is_game_over() else "Your move."
             self._say(f"{spoken}{screen_line} {tail}")
             return
         self.pending_ai = move
@@ -1208,34 +1221,48 @@ class CoachSession:
     ) -> str:
         drop = self._player_drop(before, cp_before, cp_after=cp_after)
         pawns = abs(drop) / 100
+        is_zh = self.config.language.lower().startswith("zh")
         if ask_takeback:
             facts = (
                 f"The player just played {san}. It is a serious mistake, about {pawns:.1f} pawns worse. "
                 f"A stronger move was {best_san}. Ask if they want to take it back, and wait for yes or no."
             )
-            fallback = f"{san} is a serious mistake. {best_san} was much safer. Want to take it back? Yes or no."
+            fallback = (
+                f"这步 {san} 风险很大，走 {best_san} 会稳健很多。要悔棋吗？"
+                if is_zh
+                else f"{san} is a serious mistake. {best_san} was much safer. Want to take it back? Yes or no."
+            )
         elif drop >= self.config.mistake_cp:
             facts = (
                 f"The player just played {san}. It is a poor choice, about {pawns:.1f} pawns worse. "
                 f"A stronger move was {best_san}. Say why in plain words."
             )
-            fallback = f"{san} leaves you worse off. {best_san} was the sturdier try."
+            fallback = (
+                f"这步 {san} 有点吃亏，走 {best_san} 会更扎实。"
+                if is_zh
+                else f"{san} leaves you worse off. {best_san} was the sturdier try."
+            )
         else:
             facts = (
                 f"The player just played {san}. It is a reasonable move. "
                 f"Mention it casually in fresh wording."
             )
-            fallback = f"All right, {san}."
+            fallback = f"好的，你走了 {san}。" if is_zh else f"All right, {san}."
         spoken = self.conversation.friendly_line(facts)
         return spoken or fallback
 
     def _answer_takeback(self, transcript: str) -> None:
         words = set(re.findall(r"[a-z']+", transcript.lower()))
-        if words & {"no", "nope", "keep"}:
+        is_zh = self.config.language.lower().startswith("zh")
+        if (words & {"no", "nope", "keep"}) or any(tok in transcript for tok in ("不要", "不用", "不悔", "继续", "保留", "算了")):
             self._takeback_offer = False
             self._start_ai_turn()
             return
-        if words & {"yes", "yeah", "yep", "undo"} or "take it back" in transcript.lower():
+        if (
+            (words & {"yes", "yeah", "yep", "undo"})
+            or "take it back" in transcript.lower()
+            or any(tok in transcript for tok in ("是的", "好的", "悔棋", "撤回", "退回", "要悔", "好"))
+        ):
             self._takeback_offer = False
             if self.board.move_stack:
                 self.board.pop()
@@ -1243,9 +1270,11 @@ class CoachSession:
                 self.history.pop()
             self.awaiting = "user"
             self.pending_ai = None
-            self._say("Okay. Put the piece back. Your move.")
+            self._say("好的，请把棋子放回原位，重新走一步。" if is_zh else "Okay. Put the piece back. Your move.")
             return
-        self._ask_and_listen("Say yes to take it back, or no to keep going.")
+        self._ask_and_listen(
+            "请说“悔棋”或“继续”。" if is_zh else "Say yes to take it back, or no to keep going."
+        )
 
     def _finish_restore(self, by_camera: bool) -> None:
         self.restore_text = ""
@@ -1284,6 +1313,7 @@ class CoachSession:
             self.comment_frequency,
             self.config.mistake_cp,
             self.user_color,
+            lang=self.config.language,
         )
         self.comment = text or ""
 
@@ -1294,7 +1324,7 @@ class CoachSession:
         if not lines:
             return "I do not have a suggestion in this position."
         self.hint_stage = min(3, self.hint_stage + 1)
-        return hint_text(self.board, lines[0].move, self.hint_stage)
+        return hint_text(self.board, lines[0].move, self.hint_stage, lang=self.config.language)
 
     def _why_sentence(self) -> str:
         if self.last_user_before is None or self.last_user_move is None:

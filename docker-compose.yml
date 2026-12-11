@@ -12,6 +12,7 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - COACH_API_TOKEN=${COACH_API_TOKEN:-}
+      - COACH_LANGUAGE=${COACH_LANGUAGE:-zh}
     volumes:
       # 持久化对局数据与缓存
       - ./host/data:/app/host/data

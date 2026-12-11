@@ -57,6 +57,7 @@ class AppConfig:
     default_difficulty: str = "medium"
     default_user_color: str = "white"
     default_comment_frequency: str = "mistakes"
+    language: str = "en"
     data_dir: Path = field(default_factory=lambda: HOST_ROOT / "data")
 
     def level(self, name: str) -> LevelConfig:
@@ -157,5 +158,7 @@ def load_config(path: Path | None = None) -> AppConfig:
     config.default_comment_frequency = str(
         game.get("default_comment_frequency", config.default_comment_frequency)
     )
+    file_lang = str(game.get("language", config.language) or config.language)
+    config.language = os.environ.get("COACH_LANGUAGE", file_lang).strip().lower() or "en"
     config.data_dir = HOST_ROOT / "data"
     return config

@@ -60,3 +60,5 @@ game:
   default_difficulty: medium
   default_user_color: white
   default_comment_frequency: mistakes
+  # 教练语音语言：zh（中文）或 en（英文）
+  language: zh

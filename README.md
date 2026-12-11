@@ -162,7 +162,7 @@ docker compose up -d --build   # 一键启动后台
 - [x] 免 MCP23017 面包板固件改造与实测文档
 - [x] DeepSeek API 后端全链路适配（视觉 + 教练 + ASR + TTS）
 - [x] 跨平台 Docker 一键部署（支持 Mac / Windows / 云服务器）
-- [ ] 全中文语音交互提示词与开局语音指令适配（`session.py` / `conversation.py`）
+- [x] 全中文语音交互提示词与开局语音指令适配（`session.py` / `conversation.py` / `commands.py` / `speech_lines.py`）
 - [ ] 本地 OpenCV 棋盘自动裁切与帧差触发，进一步提升识谱率并减少无效 API 调用
 - [ ] 可选纯离线方案：Piper TTS + whisper.cpp STT + OpenCV 标定检测
 

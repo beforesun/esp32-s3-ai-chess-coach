@@ -265,6 +265,8 @@ class Conversation:
         if not self.available:
             return None
         prompt = chess_context(board, history, question, lines)
+        if self.config.language.lower().startswith("zh"):
+            prompt += "\n请用自然、亲切的口语中文简短回答（2到3句话以内），棋步格位可保留如 e4、Nf3 便于听清。"
         try:
             if self.config.llm_provider == "ollama":
                 text = self._ask_ollama(prompt)
@@ -299,13 +301,21 @@ class Conversation:
 
     def friendly_line(self, facts: str) -> str:
         """One short spoken reply. Empty if neither model answers in time."""
-        instruction = (
-            "Write one or two sentences a friend would say across a chessboard. "
-            "Sound different from a script. Do not say confirmed, playable, or the engine prefers. "
-            "Use only the facts. If the facts say to ask whether to take the move back, "
-            "ask that and do not announce another move.\n"
-            f"{facts}"
-        )
+        if self.config.language.lower().startswith("zh"):
+            instruction = (
+                "请像坐在棋盘对面的棋友一样，用自然、温暖的口语中文说一到两句简短点评。"
+                "不要像机器念稿，不要说“已确认”或“引擎偏好”。"
+                "只基于下面的事实；如果事实要求询问是否悔棋，就只问是否悔棋，不要提前报出下一步走法。\n"
+                f"{facts}"
+            )
+        else:
+            instruction = (
+                "Write one or two sentences a friend would say across a chessboard. "
+                "Sound different from a script. Do not say confirmed, playable, or the engine prefers. "
+                "Use only the facts. If the facts say to ask whether to take the move back, "
+                "ask that and do not announce another move.\n"
+                f"{facts}"
+            )
         if self.config.deepseek_api_key.strip():
             base = self.config.deepseek_base_url.rstrip("/")
             model = self.config.deepseek_model.strip() or "deepseek-flash"
