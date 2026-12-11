@@ -80,16 +80,28 @@ flowchart LR
 
 ## 快速开始
 
+### 方式 A：Docker 一键部署（推荐 · Mac / Windows / 云服务器通用）
+镜像已内置 Python 3.13 与 Linux 版 Stockfish，无需手动安装棋类引擎：
+```bash
+cp .env.example .env        # 填入 DEEPSEEK_API_KEY
+docker compose up -d --build
+```
+启动后访问 `http://<本机或云服务器IP>:8000` 即可打开棋盘镜像页。若部署到云服务器，将固件 `board_config.h` 中的 `BOARD_HOST_URL` 指向云服务器地址即可脱离电脑独立使用。
+
+### 方式 B：本地直接运行（Windows / macOS / Linux）
 1. **采购与接线**：参照 [docs/BOM.md](docs/BOM.md) 备齐模块，按 [docs/HARDWARE.md](docs/HARDWARE.md) 完成面包板接线（注意 **USB-C 必须插 UART 口**，且 **GPIO3 接 100kΩ 下拉电阻**）。
 2. **部署上位机**：
    ```bash
    cd host
    python -m venv .venv
-   .\.venv\Scripts\python -m pip install -r requirements.txt
-   copy config.example.yaml config.yaml
+   .\.venv\Scripts\python -m pip install -r requirements.txt   # macOS/Linux 用 ./.venv/bin/pip
+   cp config.example.yaml config.yaml
    ```
-   安装本地 Stockfish 19 并将路径写入 `host/config.yaml`，设置 `DEEPSEEK_API_KEY` 环境变量后运行 `pytest` 验证。
-3. **烧录固件**：复制 `firmware/main/wifi_secrets.example.h` 为 `firmware/main/wifi_secrets.h` 填入 Wi-Fi 信息，在 `board_config.h` 中填写电脑局域网 IP 并核对 Flash 容量（N16R8 为 16MB，N8R8 需改为 8MB），执行：
+   安装本地 Stockfish（macOS 直接 `brew install stockfish`，Windows 下载后将路径写入 `host/config.yaml`），设置 `DEEPSEEK_API_KEY` 环境变量后运行：
+   ```bash
+   python -m chess_coach
+   ```
+3. **烧录固件**：复制 `firmware/main/wifi_secrets.example.h` 为 `firmware/main/wifi_secrets.h` 填入 Wi-Fi 信息，在 `board_config.h` 中填写上位机 IP（或云服务器地址）并核对 Flash 容量（N16R8 为 16MB，N8R8 需改为 8MB），执行：
    ```bash
    cd firmware
    idf.py set-target esp32s3 && idf.py build flash

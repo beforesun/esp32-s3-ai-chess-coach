@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+firmware/
+docs/
+bom/
+**/__pycache__/
+**/.venv/
+**/venv/
+**/.pytest_cache/
+host/config.yaml
+host/data/

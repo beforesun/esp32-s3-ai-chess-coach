@@ -38,13 +38,15 @@ $env:DEEPSEEK_API_KEY = "sk-xxxxxxxxxxxxxxxx"
 ```
 
 ### 4. 启动 FastAPI 服务并放行防火墙
-使用 `uvicorn` 监听 `0.0.0.0`（不可只监听 `127.0.0.1`，否则局域网内 ESP32-S3 无法访问）：
+在 `host/` 目录下运行（默认监听 `0.0.0.0:8000`，确保局域网内 ESP32-S3 可访问）：
 
 ```bash
-uvicorn chess_coach.server:app --host 0.0.0.0 --port 8000
+python -m chess_coach
 ```
 
-在系统防火墙中放行对应端口（默认 `8000`），并通过浏览器访问 `http://<电脑局域网IP>:8000/docs` 确认接口正常。
+> 如使用 **Docker / 云服务器一键部署**，在项目根目录执行 `cp .env.example .env`（填入 `DEEPSEEK_API_KEY`）后运行 `docker compose up -d --build` 即可，镜像已自动内置 Stockfish 与全部 Python 依赖。
+
+在系统防火墙（或云服务器安全组）中放行对应端口（默认 `8000`），并通过浏览器访问 `http://<IP>:8000/docs` 确认接口正常。
 
 ### 5. 运行自动化测试（可选）
 上游工程在 `host/tests/` 下自带 pytest 测试套件和 `device_sim.py` 设备模拟器，修改后端代码后可在无硬件条件下直接验证：

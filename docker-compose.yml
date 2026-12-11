@@ -1,0 +1,18 @@
+services:
+  chess-coach:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: esp32-chess-coach-host
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    volumes:
+      # 持久化对局数据与缓存
+      - ./host/data:/app/host/data
+      # 如需自定义棋力/模型参数，先复制 host/config.example.yaml 为 host/config.yaml 再取消下行注释：
+      # - ./host/config.yaml:/app/host/config.yaml:ro
