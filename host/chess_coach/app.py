@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -21,6 +23,7 @@ from chess_coach.llm.conversation import Conversation
 from chess_coach.speech.local_speech import board_wav, speech_status, synthesize, tone_wav, transcribe
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB cap to prevent OOM DoS
 
 
 class NewGameBody(BaseModel):
@@ -116,14 +119,20 @@ def decode_image(payload: bytes) -> np.ndarray:
 
 async def _binary_upload(request: Request, field: str) -> bytes:
     """Accept a raw JPEG or WAV from the Core, or a multipart upload from the simulator."""
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Upload exceeds 5 MB limit.")
     content_type = request.headers.get("content-type", "")
     if "multipart/form-data" in content_type:
         form = await request.form()
         upload = form.get(field)
         if upload is None:
             raise ValueError(f"The upload is missing {field}.")
-        return await upload.read()
-    payload = await request.body()
+        payload = await upload.read(MAX_UPLOAD_BYTES + 1)
+    else:
+        payload = await request.body()
+    if len(payload) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Upload exceeds 5 MB limit.")
     if not payload:
         raise ValueError("The upload was empty.")
     return payload
@@ -143,6 +152,17 @@ def create_app(config: AppConfig | None = None, session: CoachSession | None = N
     app = FastAPI(title="H2E Chess Coach", lifespan=lifespan)
     app.state.session = session
     app.state.engine = session.engine
+
+    @app.middleware("http")
+    async def optional_api_token_auth(request: Request, call_next):
+        expected = os.environ.get("COACH_API_TOKEN", "").strip()
+        if expected and request.url.path.startswith("/api/") and request.url.path != "/api/health":
+            auth = request.headers.get("authorization", "")
+            bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            provided = bearer or request.headers.get("x-api-key", "").strip()
+            if not provided or not hmac.compare_digest(provided, expected):
+                return JSONResponse(status_code=401, content={"error": "Unauthorized"})
+        return await call_next(request)
 
     @app.exception_handler(ValueError)
     async def value_error(_request: Request, exc: ValueError) -> JSONResponse:

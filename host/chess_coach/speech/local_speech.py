@@ -24,6 +24,7 @@ logger = logging.getLogger("chess_coach.speech")
 logging.getLogger("websockets").setLevel(logging.WARNING)
 
 _VOICE_CACHE: dict[str, tuple[bytes, int]] = {}
+_VOICE_CACHE_LOCK = threading.Lock()
 _LIVE_MODEL = "models/gemini-3.8-live"
 
 
@@ -70,7 +71,10 @@ def transcribe(config: AppConfig, wav_bytes: bytes) -> str:
             str(output),
             "--output-txt",
         ]
-        completed = subprocess.run(command, check=False, capture_output=True, text=True)
+        try:
+            completed = subprocess.run(command, check=False, capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("whisper.cpp timed out while transcribing.") from exc
         if completed.returncode != 0:
             logger.warning("whisper.cpp failed: %s", completed.stderr[-400:])
             raise RuntimeError("whisper.cpp could not transcribe that recording.")
@@ -336,7 +340,8 @@ def speak(
         cache_key = f"ash:{text}"
     else:
         cache_key = f"fenrir:{text}"
-    cached = _VOICE_CACHE.get(cache_key)
+    with _VOICE_CACHE_LOCK:
+        cached = _VOICE_CACHE.get(cache_key)
     if cached is not None:
         on_chunk(cached[0], cached[1])
         return
@@ -374,17 +379,22 @@ def speak(
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "reply.wav"
             command = [config.piper_bin, "--model", config.piper_model, "--output_file", str(target)]
-            completed = subprocess.run(command, input=text, text=True, capture_output=True, check=False)
-            if completed.returncode == 0 and target.exists() and not cancel.is_set():
+            try:
+                completed = subprocess.run(command, input=text, text=True, capture_output=True, check=False, timeout=60)
+            except subprocess.TimeoutExpired:
+                logger.warning("Piper timed out after 60s")
+                completed = None
+            if completed is not None and completed.returncode == 0 and target.exists() and not cancel.is_set():
                 pcm, rate = _pcm_from_wav(_to_board_rate(target.read_bytes()))
                 forward(pcm, rate)
                 produced = bool(pcm)
-            elif completed.returncode != 0:
+            elif completed is not None and completed.returncode != 0:
                 logger.warning("Piper failed: %s", completed.stderr[-400:])
     if produced and parts and not cancel.is_set():
-        if len(_VOICE_CACHE) >= 24:
-            _VOICE_CACHE.pop(next(iter(_VOICE_CACHE)))
-        _VOICE_CACHE[cache_key] = (b"".join(parts), rate_holder["rate"])
+        with _VOICE_CACHE_LOCK:
+            if len(_VOICE_CACHE) >= 24:
+                _VOICE_CACHE.pop(next(iter(_VOICE_CACHE)))
+            _VOICE_CACHE[cache_key] = (b"".join(parts), rate_holder["rate"])
 
 
 def _gemini_voice(config: AppConfig, text: str) -> bytes | None:
@@ -394,24 +404,29 @@ def _gemini_voice(config: AppConfig, text: str) -> bytes | None:
         return None
     voice = getattr(config, "gemini_voice", "") or "Fenrir"
     model = "gemini-3.1-flash-tts-preview"
-    response = httpx.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        params={"key": key},
-        json={
-            "contents": [{"parts": [{"text": text}]}],
-            "generationConfig": {
-                "responseModalities": ["AUDIO"],
-                "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
+    try:
+        response = httpx.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            params={"key": key},
+            json={
+                "contents": [{"parts": [{"text": text}]}],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
+                },
             },
-        },
-        timeout=40,
-    )
+            timeout=40,
+        )
+    except Exception as exc:
+        logger.warning("Gemini voice request failed: %s", type(exc).__name__)
+        return None
     if response.status_code != 200:
         logger.warning("Gemini voice failed: %s", response.status_code)
         return None
     pcm = b""
     rate = 24000
-    parts = response.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    candidates = response.json().get("candidates") or []
+    parts = (candidates[0].get("content") or {}).get("parts", []) if candidates else []
     for part in parts:
         inline = part.get("inlineData") or {}
         encoded = inline.get("data")

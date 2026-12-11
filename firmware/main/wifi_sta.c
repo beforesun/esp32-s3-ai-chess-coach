@@ -7,15 +7,12 @@
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/event_groups.h"
 #include "nvs_flash.h"
 
 #include "wifi_secrets.h"
 
 static const char *TAG = "wifi";
-static EventGroupHandle_t s_wifi;
-static const int WIFI_CONNECTED_BIT = BIT0;
-static bool s_connected;
+static volatile bool s_connected;
 
 static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data) {
     (void)arg;
@@ -28,7 +25,6 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data) {
         ESP_LOGW(TAG, "disconnected, retrying");
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         s_connected = true;
-        xEventGroupSetBits(s_wifi, WIFI_CONNECTED_BIT);
         ESP_LOGI(TAG, "connected");
     }
 }
@@ -51,15 +47,19 @@ bool wifi_start(void) {
     esp_netif_create_default_wifi_sta();
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-    s_wifi = xEventGroupCreate();
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &on_wifi, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &on_wifi, NULL));
     wifi_config_t wifi = {0};
-    strncpy((char *)wifi.sta.ssid, WIFI_SSID, sizeof(wifi.sta.ssid) - 1);
-    strncpy((char *)wifi.sta.password, WIFI_PASS, sizeof(wifi.sta.password) - 1);
+    size_t ssid_len = strlen(WIFI_SSID);
+    if (ssid_len > sizeof(wifi.sta.ssid)) ssid_len = sizeof(wifi.sta.ssid);
+    memcpy(wifi.sta.ssid, WIFI_SSID, ssid_len);
+    size_t pass_len = strlen(WIFI_PASS);
+    if (pass_len > sizeof(wifi.sta.password)) pass_len = sizeof(wifi.sta.password);
+    memcpy(wifi.sta.password, WIFI_PASS, pass_len);
     wifi.sta.threshold.authmode = WIFI_PASS[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi));
     ESP_ERROR_CHECK(esp_wifi_start());
+    esp_wifi_set_ps(WIFI_PS_NONE);
     return true;
 }

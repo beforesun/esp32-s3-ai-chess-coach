@@ -121,9 +121,11 @@ static void post_unable(const char *action, const char *reason) {
     request("/api/device/unable", HTTP_METHOD_POST, "application/json", (const uint8_t *)json, strlen(json), 8000);
 }
 
-static void say_hello(void) {
-    char json[768];
-    snprintf(json, sizeof(json),
+static esp_err_t say_hello(void) {
+    const size_t cap = 1536;
+    char *json = malloc(cap);
+    if (json == NULL) return ESP_ERR_NO_MEM;
+    snprintf(json, cap,
              "{\"firmware\":\"h2e-chess-coach\",\"target\":\"esp32s3\","
              "\"board_config_complete\":%d,\"detected_flash_bytes\":%u,"
              "\"detected_psram_bytes\":%u,\"configured_flash_mb\":%d,"
@@ -132,18 +134,25 @@ static void say_hello(void) {
              BOARD_CONFIG_COMPLETE, board_detected_flash_bytes(), board_detected_psram_bytes(),
              BOARD_FLASH_SIZE_MB, BOARD_PSRAM_SIZE_MB, board_detected_psram_mode(), board_camera_reason(),
              board_audio_reason(), board_mismatch_reason(), board_missing_fields());
-    request("/api/device/hello", HTTP_METHOD_POST, "application/json", (const uint8_t *)json, strlen(json), 8000);
+    esp_err_t err = request("/api/device/hello", HTTP_METHOD_POST, "application/json",
+                            (const uint8_t *)json, strlen(json), 8000);
+    free(json);
+    return err;
 }
 
 static const char *json_action(void) {
     const char *key = strstr(s_response, "\"action\"");
     if (key == NULL) return "idle";
-    const char *quote = strchr(key + 8, '"');
-    if (quote == NULL) return "idle";
-    quote++;
-    if (strncmp(quote, "capture", 7) == 0) return "capture";
-    if (strncmp(quote, "record", 6) == 0) return "record";
-    if (strncmp(quote, "play", 4) == 0) return "play";
+    const char *p = key + 8;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return "idle";
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return "idle";
+    p++;
+    if (strncmp(p, "capture\"", 8) == 0) return "capture";
+    if (strncmp(p, "record\"", 7) == 0) return "record";
+    if (strncmp(p, "play\"", 5) == 0) return "play";
     return "idle";
 }
 
@@ -207,9 +216,22 @@ static void play_reply(void) {
             break;
         }
         esp_http_client_fetch_headers(client);
+        int status = esp_http_client_get_status_code(client);
+        if (status < 200 || status >= 300) {
+            ESP_LOGW(TAG, "playback HTTP %d", status);
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+            break;
+        }
         int total = esp_http_client_get_content_length(client);
         expected = total;
-        if (total <= 0 || total > 1024 * 1024) total = 1024 * 1024;
+        if (expected > 1024 * 1024) {
+            ESP_LOGW(TAG, "playback WAV too large (%d bytes > 1 MB), skipping", expected);
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+            break;
+        }
+        if (total <= 0) total = 1024 * 1024;
         free(wav);
         wav = heap_caps_malloc((size_t)total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (wav == NULL) wav = malloc((size_t)total);
@@ -252,12 +274,12 @@ void host_link_task(void *arg) {
     xTaskCreate(button_task, "button", 4096, NULL, 4, NULL);
     while (true) {
         if (!wifi_is_connected() || BOARD_HOST_URL[0] == '\0') {
+            announced = false;
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
         if (!announced) {
-            say_hello();
-            announced = true;
+            if (say_hello() == ESP_OK) announced = true;
         }
         if (request("/api/device/pending", HTTP_METHOD_GET, NULL, NULL, 0, 8000) != ESP_OK) {
             vTaskDelay(pdMS_TO_TICKS(1000));

@@ -1,6 +1,7 @@
 #include "status_server.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -11,8 +12,12 @@
 static const char *TAG = "status";
 
 static esp_err_t status_json(httpd_req_t *req) {
-    char body[1400];
-    snprintf(body, sizeof(body),
+    const size_t body_cap = 1536;
+    char *body = malloc(body_cap);
+    if (body == NULL) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    }
+    snprintf(body, body_cap,
              "{\"firmware\":\"h2e-chess-coach\",\"target\":\"esp32s3\","
              "\"board_config_complete\":%d,\"detected_flash_bytes\":%u,"
              "\"detected_psram_bytes\":%u,\"configured_flash_mb\":%d,"
@@ -22,7 +27,9 @@ static esp_err_t status_json(httpd_req_t *req) {
              BOARD_FLASH_SIZE_MB, BOARD_PSRAM_SIZE_MB, board_detected_psram_mode(), board_camera_reason(),
              board_audio_reason(), board_mismatch_reason(), board_missing_fields());
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, body);
+    esp_err_t err = httpd_resp_sendstr(req, body);
+    free(body);
+    return err;
 }
 
 static esp_err_t status_page(httpd_req_t *req) {

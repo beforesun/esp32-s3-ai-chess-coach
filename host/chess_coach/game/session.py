@@ -147,7 +147,7 @@ class CoachSession:
     last_vision_ms: float | None = None
     last_voice_ms: float | None = None
     game_id: str = ""
-    _lock: threading.Lock = field(default_factory=threading.Lock)
+    _lock: threading.RLock = field(default_factory=threading.RLock)
 
     def __post_init__(self) -> None:
         self.auto_commit = self.config.auto_commit
@@ -446,20 +446,28 @@ class CoachSession:
 
     def load_game(self, game_id: str) -> dict:
         with self._lock:
-            path = self.data_dir / "games" / f"{game_id}.json"
-            if not path.exists():
+            cleaned_id = game_id.strip()
+            if not cleaned_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", cleaned_id):
+                raise ValueError("Invalid saved game id.")
+            games_dir = (self.data_dir / "games").resolve()
+            path = (games_dir / f"{cleaned_id}.json").resolve()
+            if not path.is_relative_to(games_dir) or not path.exists():
                 raise ValueError("That saved game was not found.")
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict) or "fen" not in raw:
+                    raise ValueError("Saved game file is corrupted.")
+            except (json.JSONDecodeError, OSError) as exc:
+                raise ValueError("Saved game file could not be read.") from exc
             current = self.board.copy(stack=False)
             if self.pending_ai is not None:
                 current.push(self.pending_ai)
             self._apply_snapshot(raw)
-            self.restore_text = restore_instructions(current, self.board if self.pending_ai is None else self._board_after_pending())
             target = self._board_after_pending() if self.pending_ai is not None else self.board
             self.restore_text = restore_instructions(current, target)
             if current.board_fen() == target.board_fen():
                 self.restore_text = ""
-                self._say(f"Resumed game {game_id}.")
+                self._say(f"Resumed game {cleaned_id}.")
             else:
                 self.awaiting = "restore"
                 self.image_aligned = False
@@ -794,6 +802,10 @@ class CoachSession:
         logger.info("vision_latency_ms=%.1f status=button", self.last_vision_ms)
 
     def public_state(self) -> dict:
+        with self._lock:
+            return self._public_state_unlocked()
+
+    def _public_state_unlocked(self) -> dict:
         arrow_move = self.pending_ai
         if arrow_move is None and self.board.move_stack:
             arrow_move = self.board.peek()
@@ -1392,7 +1404,7 @@ class CoachSession:
             pass
         compact = cleaned.replace("-", "").lower()
         try:
-            move = chess.Move.from_uci(cleaned.lower())
+            move = chess.Move.from_uci(compact)
         except ValueError:
             move = None
         if move is not None and move in self.board.legal_moves:
@@ -1458,7 +1470,12 @@ class CoachSession:
             try:
                 move = scratch.parse_san(uci_or_san)
             except ValueError:
-                move = chess.Move.from_uci(uci_or_san)
+                try:
+                    move = chess.Move.from_uci(uci_or_san)
+                    if move not in scratch.legal_moves:
+                        return list(self.history)
+                except ValueError:
+                    return list(self.history)
             names.append(scratch.san(move))
             scratch.push(move)
         return names
@@ -1503,7 +1520,10 @@ class CoachSession:
                 self._voice_pcm.extend(chunk)
 
         def work() -> None:
-            speak(self.config, text, cancel, on_chunk)
+            try:
+                speak(self.config, text, cancel, on_chunk)
+            except Exception:
+                logger.exception("Voice synthesis failed")
             wav = None
             with self._voice_lock:
                 if self.utterance_id != utterance:
@@ -1516,6 +1536,9 @@ class CoachSession:
             if wav is not None and not self._screen_play():
                 self.listening_paused = True
                 self.device.queue_play(board_wav(wav, self.volume / 100))
+            elif not self._screen_play():
+                # Avoid permanent listening_paused deadlock if TTS returned nothing
+                self.listening_paused = False
 
         threading.Thread(target=work, name="coach-voice", daemon=True).start()
 
@@ -1539,9 +1562,29 @@ class CoachSession:
         }
 
     def _apply_snapshot(self, raw: dict) -> None:
-        self.board = chess.Board(raw["fen"])
-        self.history = list(raw.get("history") or [])
-        self.user_color = COLORS[raw.get("user_color", "white")]
+        target_board = chess.Board(raw["fen"])
+        history = list(raw.get("history") or [])
+        replayed = chess.Board()
+        replay_ok = True
+        for token in history:
+            try:
+                move = replayed.parse_san(token)
+            except ValueError:
+                try:
+                    move = chess.Move.from_uci(token)
+                    if move not in replayed.legal_moves:
+                        replay_ok = False
+                        break
+                except ValueError:
+                    replay_ok = False
+                    break
+            replayed.push(move)
+        if replay_ok and replayed.board_fen() == target_board.board_fen() and replayed.turn == target_board.turn:
+            self.board = replayed
+        else:
+            self.board = target_board
+        self.history = history
+        self.user_color = COLORS.get(raw.get("user_color", "white"), chess.WHITE)
         self.mode = raw.get("mode", "opponent")
         self.difficulty = raw.get("difficulty", "medium")
         self.comment_frequency = raw.get("comment_frequency", "mistakes")

@@ -120,6 +120,16 @@ class Engine:
                     logger.exception("Stockfish did not quit cleanly")
                 self._engine = None
 
+    def _drop_broken_engine(self) -> None:
+        if self._engine is not None:
+            try:
+                self._engine.close()
+            except Exception:
+                pass
+            self._engine = None
+            self.backend = "fallback"
+            self.notice = "Stockfish exited unexpectedly; using the built-in search."
+
     def choose_move(self, board: chess.Board, difficulty: str) -> chess.Move:
         legal = list(board.legal_moves)
         if not legal:
@@ -130,6 +140,7 @@ class Engine:
                     return self._stockfish_move(board, difficulty)
                 except Exception:
                     logger.exception("Stockfish move failed; using the built-in search")
+                    self._drop_broken_engine()
             return self._fallback_move(board, difficulty)
 
     def analyze(self, board: chess.Board, multipv: int | None = None) -> list[AnalysisLine]:
@@ -142,6 +153,7 @@ class Engine:
                     return self._stockfish_analysis(board, count)
                 except Exception:
                     logger.exception("Stockfish analysis failed; using the built-in search")
+                    self._drop_broken_engine()
             return self._fallback_analysis(board, count)
 
     def evaluate_cp(self, board: chess.Board) -> int:

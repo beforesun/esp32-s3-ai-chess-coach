@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 import time
 
 import chess
@@ -229,7 +230,10 @@ class Conversation:
             timeout=30,
         )
         response.raise_for_status()
-        return str(response.json()["choices"][0]["message"].get("content") or "")
+        choices = response.json().get("choices") or []
+        if not choices:
+            return ""
+        return str((choices[0].get("message") or {}).get("content") or "")
 
     def _gemini_ready(self) -> bool:
         model = self.config.gemini_model.strip()
@@ -246,7 +250,8 @@ class Conversation:
             response.raise_for_status()
             names = [item.get("name", "") for item in response.json().get("models", [])]
         except Exception as exc:
-            self.detail = f"Gemini model list was not available: {exc}"
+            safe_msg = re.sub(r"([?&]key=)[^&\s'\"]+", r"\1***", str(exc))
+            self.detail = f"Gemini model list was not available: {safe_msg}"
             return False
         if not any(name == model or name.endswith("/" + model) for name in names):
             self.detail = f"The configured Gemini model {model} is not in the account model list."

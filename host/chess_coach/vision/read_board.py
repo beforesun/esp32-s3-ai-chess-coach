@@ -8,7 +8,7 @@ import re
 import chess
 
 _PLACEMENT = re.compile(r"((?:[rnbqkpRNBQKP1-8]{1,8}/){7}[rnbqkpRNBQKP1-8]{1,8})")
-_FROM_TO = re.compile(r"\b([a-h][1-8])\s*(?:to|-)\s*([a-h][1-8])\b", re.IGNORECASE)
+_FROM_TO = re.compile(r"\b([a-h][1-8])\s*(?:to|-)?\s*([a-h][1-8])([qrbn])?\b", re.IGNORECASE)
 _CASTLE_ROOK = {
     "e1g1": "h1f1",
     "e1c1": "a1d1",
@@ -40,13 +40,13 @@ def explain_position(board: chess.Board, pending: chess.Move | None, text: str) 
     """Pick the board orientation that is one legal step from the game."""
     if not text or not text.strip():
         return SeenPosition("unreadable")
-    if re.search(r"\bNONE\b", text, re.IGNORECASE) and not _FROM_TO.search(text):
-        return SeenPosition("unchanged")
     named = _explain_named_moves(board, pending, text)
     if named is not None and named.status != "mismatch":
         return named
     placement = parse_placement(text)
     if not placement:
+        if re.search(r"\bNONE\b", text, re.IGNORECASE) and not _FROM_TO.search(text):
+            return SeenPosition("unchanged")
         return named or SeenPosition("unreadable")
     best: tuple[tuple[int, int], SeenPosition] | None = None
     for candidate in _symmetries(placement):
@@ -89,8 +89,8 @@ def _explain_named_moves(board: chess.Board, pending: chess.Move | None, text: s
 
 def _castle_names(text: str) -> list[str]:
     names: list[str] = []
-    for origin, target in _FROM_TO.findall(text):
-        uci = (origin + target).lower()
+    for origin, target, promo in _FROM_TO.findall(text):
+        uci = (origin + target + promo).lower()
         if uci not in names:
             names.append(uci)
     lowered = text.lower()
@@ -129,12 +129,51 @@ def _valid(placement: str) -> bool:
     return True
 
 
+def _expand_placement(placement: str) -> list[list[str]]:
+    grid: list[list[str]] = []
+    for rank in placement.split("/"):
+        row: list[str] = []
+        for ch in rank:
+            if ch.isdigit():
+                row.extend([""] * int(ch))
+            else:
+                row.append(ch)
+        grid.append(row)
+    return grid
+
+
+def _compress_grid(grid: list[list[str]]) -> str:
+    ranks: list[str] = []
+    for row in grid:
+        out: list[str] = []
+        empty = 0
+        for cell in row:
+            if not cell:
+                empty += 1
+            else:
+                if empty:
+                    out.append(str(empty))
+                    empty = 0
+                out.append(cell)
+        if empty:
+            out.append(str(empty))
+        ranks.append("".join(out))
+    return "/".join(ranks)
+
+
 def _symmetries(placement: str) -> list[str]:
-    mirror = "/".join(rank[::-1] for rank in placement.split("/"))
-    rotated = "/".join(rank[::-1] for rank in reversed(placement.split("/")))
-    rotated_mirror = "/".join(rank[::-1] for rank in reversed(mirror.split("/")))
+    grid = _expand_placement(placement)
+    if len(grid) != 8 or any(len(row) != 8 for row in grid):
+        return [placement] if _valid(placement) else []
+    variants: list[list[list[str]]] = []
+    cur = grid
+    for _ in range(4):
+        variants.append(cur)
+        variants.append([list(reversed(row)) for row in cur])
+        cur = [[cur[7 - c][r] for c in range(8)] for r in range(8)]
     found: list[str] = []
-    for item in (placement, rotated, mirror, rotated_mirror):
+    for variant in variants:
+        item = _compress_grid(variant)
         if item not in found and _valid(item):
             found.append(item)
     return found

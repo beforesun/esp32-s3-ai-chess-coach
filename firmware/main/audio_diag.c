@@ -8,6 +8,7 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "board_config.h"
@@ -15,7 +16,6 @@
 
 #if !(defined(BOARD_BUTTON_PIN) && BOARD_BUTTON_PIN >= 0)
 #include "driver/i2c_master.h"
-#include "freertos/semphr.h"
 #endif
 
 static const char *TAG = "audio";
@@ -23,6 +23,20 @@ static i2s_chan_handle_t s_tx;
 static i2s_chan_handle_t s_rx;
 static bool s_ready;
 static volatile bool s_playing;
+static SemaphoreHandle_t s_audio_lock;
+static portMUX_TYPE s_lock_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void ensure_audio_lock(void) {
+    if (s_audio_lock != NULL) return;
+    SemaphoreHandle_t created = xSemaphoreCreateMutex();
+    portENTER_CRITICAL(&s_lock_mux);
+    if (s_audio_lock == NULL) {
+        s_audio_lock = created;
+        created = NULL;
+    }
+    portEXIT_CRITICAL(&s_lock_mux);
+    if (created != NULL) vSemaphoreDelete(created);
+}
 
 bool audio_is_playing(void) { return s_playing; }
 void audio_release(uint8_t *buffer) { free(buffer); }
@@ -144,6 +158,14 @@ bool expander_button_down(void) {
 
 #endif
 
+static void set_amplifier_power(bool on) {
+#if BOARD_AUDIO_PIN_PA >= 0
+    gpio_set_level(BOARD_AUDIO_PIN_PA, on ? 1 : 0);
+#else
+    (void)on;
+#endif
+}
+
 static esp_err_t enable_amplifier(void) {
 #if BOARD_AUDIO_PIN_PA >= 0
     gpio_config_t io = {
@@ -154,8 +176,9 @@ static esp_err_t enable_amplifier(void) {
         .intr_type = GPIO_INTR_DISABLE,
     };
     ESP_RETURN_ON_ERROR(gpio_config(&io), TAG, "amplifier pin failed");
-    gpio_set_level(BOARD_AUDIO_PIN_PA, 1);
-    ESP_LOGI(TAG, "MAX98357A enabled on direct GPIO%d", BOARD_AUDIO_PIN_PA);
+    /* Keep amplifier muted when idle to reduce hum and peak USB current. */
+    gpio_set_level(BOARD_AUDIO_PIN_PA, 0);
+    ESP_LOGI(TAG, "MAX98357A configured on direct GPIO%d (power-gated)", BOARD_AUDIO_PIN_PA);
     return ESP_OK;
 #else
     esp_err_t err = expander_prepare();
@@ -166,7 +189,7 @@ static esp_err_t enable_amplifier(void) {
 #endif
 }
 
-esp_err_t audio_diag_init(void) {
+static esp_err_t audio_diag_init_locked(void) {
     if (s_ready) return ESP_OK;
     if (!board_audio_i2s_ready()) {
         ESP_LOGW(TAG, "%s", board_audio_reason());
@@ -178,10 +201,15 @@ esp_err_t audio_diag_init(void) {
     channel.auto_clear = true;
     channel.dma_desc_num = 8;
     channel.dma_frame_num = 512;
-    ESP_RETURN_ON_ERROR(i2s_new_channel(&channel, &s_tx, &s_rx), TAG, "i2s channel failed");
+    esp_err_t err = i2s_new_channel(&channel, &s_tx, &s_rx);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "i2s channel failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    /* INMP441 requires 64 BCLK/WS (32-bit stereo slots); MAX98357A supports 32-bit slots as well. */
     i2s_std_config_t standard = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(BOARD_AUDIO_SAMPLE_RATE),
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
             .mclk = BOARD_AUDIO_PIN_MCLK >= 0 ? BOARD_AUDIO_PIN_MCLK : I2S_GPIO_UNUSED,
             .bclk = BOARD_AUDIO_PIN_BCLK,
@@ -196,12 +224,35 @@ esp_err_t audio_diag_init(void) {
         },
     };
     standard.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
-    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_tx, &standard), TAG, "speaker init failed");
-    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_rx, &standard), TAG, "microphone init failed");
-    ESP_RETURN_ON_ERROR(i2s_channel_enable(s_tx), TAG, "speaker enable failed");
-    ESP_RETURN_ON_ERROR(i2s_channel_enable(s_rx), TAG, "microphone enable failed");
+    err = i2s_channel_init_std_mode(s_tx, &standard);
+    if (err == ESP_OK) err = i2s_channel_init_std_mode(s_rx, &standard);
+    if (err == ESP_OK) err = i2s_channel_enable(s_tx);
+    if (err == ESP_OK) err = i2s_channel_enable(s_rx);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "i2s init/enable failed: %s", esp_err_to_name(err));
+        if (s_tx != NULL) {
+            i2s_channel_disable(s_tx);
+            i2s_del_channel(s_tx);
+            s_tx = NULL;
+        }
+        if (s_rx != NULL) {
+            i2s_channel_disable(s_rx);
+            i2s_del_channel(s_rx);
+            s_rx = NULL;
+        }
+        return err;
+    }
     s_ready = true;
     return ESP_OK;
+}
+
+esp_err_t audio_diag_init(void) {
+    ensure_audio_lock();
+    if (s_audio_lock == NULL) return ESP_ERR_NO_MEM;
+    xSemaphoreTake(s_audio_lock, portMAX_DELAY);
+    esp_err_t err = audio_diag_init_locked();
+    xSemaphoreGive(s_audio_lock);
+    return err;
 }
 
 static void write_wav_header(uint8_t *header, uint32_t pcm_bytes, uint32_t rate) {
@@ -226,54 +277,92 @@ static void write_wav_header(uint8_t *header, uint32_t pcm_bytes, uint32_t rate)
     memcpy(header + 40, &pcm_bytes, 4);
 }
 
+static bool find_wav_data(const uint8_t *wav, size_t length, const uint8_t **pcm_out, size_t *size_out) {
+    if (length < 44 || memcmp(wav, "RIFF", 4) != 0 || memcmp(wav + 8, "WAVE", 4) != 0) return false;
+    size_t pos = 12;
+    while (pos + 8 <= length) {
+        uint32_t chunk_size = 0;
+        memcpy(&chunk_size, wav + pos + 4, 4);
+        if (memcmp(wav + pos, "data", 4) == 0) {
+            size_t avail = length - (pos + 8);
+            *pcm_out = wav + pos + 8;
+            *size_out = chunk_size < avail ? chunk_size : avail;
+            return true;
+        }
+        size_t step = 8 + (size_t)chunk_size + (chunk_size & 1U);
+        if (step < 8 || pos + step > length) break;
+        pos += step;
+    }
+    return false;
+}
+
 esp_err_t audio_record_wav(uint8_t **out, size_t *length, int milliseconds) {
     *out = NULL;
     *length = 0;
     if (s_playing) return ESP_ERR_INVALID_STATE;
-    esp_err_t err = audio_diag_init();
-    if (err != ESP_OK) return err;
+    ensure_audio_lock();
+    if (s_audio_lock == NULL) return ESP_ERR_NO_MEM;
+    if (xSemaphoreTake(s_audio_lock, pdMS_TO_TICKS(500)) != pdTRUE) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = audio_diag_init_locked();
+    if (err != ESP_OK) {
+        xSemaphoreGive(s_audio_lock);
+        return err;
+    }
     if (milliseconds < 200) milliseconds = 200;
     if (milliseconds > 4000) milliseconds = 4000;
-    size_t mono_bytes = (size_t)BOARD_AUDIO_SAMPLE_RATE * 2 * (size_t)milliseconds / 1000;
-    size_t stereo_bytes = mono_bytes * 2;
-    uint8_t *stereo = malloc(stereo_bytes);
+    size_t target_samples = (size_t)BOARD_AUDIO_SAMPLE_RATE * (size_t)milliseconds / 1000;
+    size_t mono_bytes = target_samples * 2;
     uint8_t *wav = malloc(44 + mono_bytes);
-    if (stereo == NULL || wav == NULL) {
-        free(stereo);
-        free(wav);
+    if (wav == NULL) {
+        xSemaphoreGive(s_audio_lock);
         return ESP_ERR_NO_MEM;
     }
-    size_t filled = 0;
-    while (filled < stereo_bytes && !s_playing) {
+    /* Stream 32-bit stereo DMA chunks and extract left-channel 16-bit PCM on the fly. */
+    int32_t chunk[256];
+    int16_t *mono = (int16_t *)(wav + 44);
+    size_t recorded = 0;
+    while (recorded < target_samples && !s_playing) {
+        size_t frames_want = target_samples - recorded;
+        if (frames_want > 128) frames_want = 128;
         size_t got = 0;
-        err = i2s_channel_read(s_rx, stereo + filled, stereo_bytes - filled, &got, 200);
+        err = i2s_channel_read(s_rx, chunk, frames_want * 8, &got, 250);
         if (err != ESP_OK) {
-            free(stereo);
             free(wav);
+            xSemaphoreGive(s_audio_lock);
             return err;
         }
-        filled += got;
+        size_t frames_got = got / 8;
+        for (size_t i = 0; i < frames_got && recorded < target_samples; ++i) {
+            mono[recorded++] = (int16_t)(chunk[i * 2] >> 16);
+        }
     }
-    size_t pairs = filled / 4;
-    int16_t *in = (int16_t *)stereo;
-    int16_t *mono = (int16_t *)(wav + 44);
-    for (size_t i = 0; i < pairs; ++i) mono[i] = in[i * 2];
-    free(stereo);
-    write_wav_header(wav, (uint32_t)(pairs * 2), BOARD_AUDIO_SAMPLE_RATE);
+    xSemaphoreGive(s_audio_lock);
+    if (s_playing || recorded == 0) {
+        free(wav);
+        return ESP_ERR_INVALID_STATE;
+    }
+    write_wav_header(wav, (uint32_t)(recorded * 2), BOARD_AUDIO_SAMPLE_RATE);
     *out = wav;
-    *length = 44 + pairs * 2;
+    *length = 44 + recorded * 2;
     return ESP_OK;
 }
 
 esp_err_t audio_play_wav(const uint8_t *wav, size_t length) {
-    if (length < 44 || memcmp(wav, "RIFF", 4) != 0) return ESP_ERR_INVALID_ARG;
-    esp_err_t err = audio_diag_init();
-    if (err != ESP_OK) return err;
-    s_playing = true;
-    const uint8_t *pcm = wav + 44;
-    size_t remaining = length - 44;
+    const uint8_t *pcm = NULL;
+    size_t remaining = 0;
+    if (!find_wav_data(wav, length, &pcm, &remaining)) return ESP_ERR_INVALID_ARG;
     if (remaining % 2) remaining--;
-    static int16_t block[256];
+    ensure_audio_lock();
+    if (s_audio_lock == NULL) return ESP_ERR_NO_MEM;
+    xSemaphoreTake(s_audio_lock, portMAX_DELAY);
+    esp_err_t err = audio_diag_init_locked();
+    if (err != ESP_OK) {
+        xSemaphoreGive(s_audio_lock);
+        return err;
+    }
+    s_playing = true;
+    set_amplifier_power(true);
+    int32_t block[256];
     size_t offset = 0;
     int stalls = 0;
     while (offset + 1 < remaining) {
@@ -281,29 +370,31 @@ esp_err_t audio_play_wav(const uint8_t *wav, size_t length) {
         if (samples > 128) samples = 128;
         const int16_t *mono = (const int16_t *)(pcm + offset);
         for (size_t i = 0; i < samples; ++i) {
-            block[i * 2] = mono[i];
-            block[i * 2 + 1] = mono[i];
+            int32_t sample32 = ((int32_t)mono[i]) << 16;
+            block[i * 2] = sample32;
+            block[i * 2 + 1] = sample32;
         }
         size_t wrote = 0;
-        err = i2s_channel_write(s_tx, block, samples * 4, &wrote, 1000);
-        if (wrote >= 4) {
-            offset += (wrote / 4) * 2;
+        err = i2s_channel_write(s_tx, block, samples * 8, &wrote, 200);
+        if (wrote >= 8) {
+            offset += (wrote / 8) * 2;
             stalls = 0;
             continue;
         }
-        if (++stalls > 40) {
+        if (++stalls > 10) {
             ESP_LOGW(TAG, "speaker stalled at %u of %u bytes", (unsigned)offset, (unsigned)remaining);
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
-    /* Clock out a little silence so the last word leaves the DMA buffer. */
+    /* Clock out a short silence tail so the last samples leave the DMA buffer. */
     memset(block, 0, sizeof(block));
-    for (int pad = 0; pad < 8; ++pad) {
+    for (int pad = 0; pad < 4; ++pad) {
         size_t wrote = 0;
-        i2s_channel_write(s_tx, block, sizeof(block), &wrote, 1000);
+        i2s_channel_write(s_tx, block, sizeof(block), &wrote, 200);
     }
-    vTaskDelay(pdMS_TO_TICKS(300));
+    set_amplifier_power(false);
     s_playing = false;
+    xSemaphoreGive(s_audio_lock);
     return err;
 }
