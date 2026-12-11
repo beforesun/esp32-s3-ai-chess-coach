@@ -125,3 +125,27 @@ docker compose up -d --build
 - [ ] 可选纯离线方案：Piper TTS + whisper.cpp STT + OpenCV 标定检测
 
 欢迎提交 Issue 或 Pull Request 完善硬件适配、视觉识别精度与中文教练体验。
+
+---
+
+## 致谢、改动声明与开源协议（Credits & License）
+
+### 1. 原项目署名（Upstream Attribution）
+本项目基于 How2Electronics 发布的开源项目 [DIY AI Chess Coach using ESP32-S3 CAM & OpenAI](https://how2electronics.com/diy-ai-chess-coach-using-esp32-s3-cam-openai/)（`H2E AI Chess Coach`）进行二次开发。  
+**本仓库为独立的个人/社区改造版，与 How2Electronics 无官方隶属或背书关系。**
+
+### 2. 相比原版的主要改动（Modifications）
+- **硬件与固件**：移除定制载板（H2E Core）与 MCP23017 依赖，将 `firmware/main/board_config.h` 与 `firmware/main/audio_diag.c` 改写为免打板面包板直连方案（`GPIO21` 按键 + `GPIO47` 功放使能）。
+- **上位机后端**：新增 DeepSeek API 全链路适配（`deepseek-flash` 关闭思考模式 + `/v1/tools/asr` + `/v1/tools/tts`），同时保留原有 OpenAI / Gemini / 本地 OpenCV 降级链路。
+- **部署与文档**：新增跨平台 `Dockerfile` 与 `docker-compose.yml`（内置 Stockfish），并独立编写面向面包板复刻的接线、BOM 与部署文档（未搬运原教程网页图文及定制 PCB 文件）。
+
+### 3. 开源协议（License）
+- **应用源码**：`firmware/` 与 `host/chess_coach/` 源码沿用原项目 **MIT License**，完整版权声明与许可条款见根目录 [LICENSE](./LICENSE)。
+- **第三方组件**：本仓库不包含第三方二进制或模型权重，运行所需的第三方依赖遵循其各自协议：
+  - `python-chess`（`chess`）：GPL-3.0-or-later
+  - `Stockfish`：GPL-3.0
+  - `ESP-IDF` / `espressif/esp32-camera`：Apache-2.0
+  - 若对外分发已打包上述 GPL 组件的完整镜像或软硬件成品，请依法遵守 GPL-3.0 协议要求。
+
+### 4. 免责声明（Disclaimer）
+本项目按“现状”（AS IS）提供，不作任何明示或暗示的担保。DIY 硬件接线供电安全、第三方云端 API 费用及合规使用均由使用者自行负责。
