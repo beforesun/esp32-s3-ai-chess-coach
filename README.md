@@ -1,7 +1,15 @@
 # ♟️ ESP32-S3 AI 国际象棋语音教练（新手友好 · 免打板版）
 
+[![CI & Firmware Auto-Build](https://github.com/beforesun/esp32-s3-ai-chess-coach/actions/workflows/ci-and-firmware.yml/badge.svg)](https://github.com/beforesun/esp32-s3-ai-chess-coach/actions/workflows/ci-and-firmware.yml)
+![Hardware](https://img.shields.io/badge/Hardware-ESP32--S3%20CAM-blue)
+![Engine](https://img.shields.io/badge/Engine-Stockfish-green)
+![AI](https://img.shields.io/badge/AI-DeepSeek%20API-purple)
+![License](https://img.shields.io/badge/License-MIT-yellow)
+
 > **给每一位热爱实体棋盘的国际象棋爱好者**：  
 > 厌倦了整天盯着手机和电脑屏幕下棋？本项目带你从零开始，亲手组装一个架在真实棋盘上方的 **AI 国际象棋语音教练盒子**——你像平时一样在实体棋盘上走子，按下按钮，它就能看懂局面、用顶级引擎算出最佳走法，并通过小喇叭用语音和你对弈、复盘、指导提升。
+>
+> **💰 预算与耗时预期**：全套电子模块 + 面包板 + 支架约 **¥100–¥150**（不含实体棋盘），DeepSeek 每盘棋约 **几分钱**；全程免画板、尽量免焊接、免装 C 编译环境，新手一个周末 **1–2 小时** 即可装好开下。
 
 ---
 
@@ -91,7 +99,7 @@ flowchart LR
 #### 方式 A：Docker 一键启动（最推荐 · Mac / Windows / 云服务器通用）
 已经为你打包好内置 Python 与 Stockfish 引擎的 Docker 配置，不用自己折腾环境：
 ```bash
-cp .env.example .env           # 打开 .env，把你的 DEEPSEEK_API_KEY 填进去
+cp .env.example .env           # 打开 .env，填入 DEEPSEEK_API_KEY（放公网建议同时填 COACH_API_TOKEN）
 docker compose up -d --build   # 一键启动后台
 ```
 
@@ -134,6 +142,17 @@ docker compose up -d --build   # 一键启动后台
    python -m chess_coach.usb_board --port COMx tone     # 测喇叭发声
    ```
 2. **架好支架，开下！**：把开发板夹在俯拍支架上，对准实体棋盘让 64 个格子清晰入镜（尽量避免强光反光），打开手机/电脑镜像页，按下实体按键，享受你的专属 AI 国际象棋教练吧！
+
+#### 🗣️ 常用中文语音口令速查表（同时兼容英文）
+
+| 场景 | 你可以直接对盒子说 | 效果 |
+| --- | --- | --- |
+| **开局设置** | `执白` / `执黑`、`新手` / `简单` / `中等` / `困难` | 选择执子颜色与教练棋力 |
+| **切换模式** | `教练模式` / `对弈模式` | 开启或关闭实时点评 |
+| **要提示** | `给个提示` / `怎么走` | 分 3 级由浅入深给提示（策略→棋子→具体走法） |
+| **复盘提问** | `为什么这步不好` / `如果我走 Nf3 会怎样` | 结合 Stockfish 引擎给出中文口语讲解 |
+| **悔棋** | `悔棋`（退一步）/ `悔一回合`（退两步） | 撤回走法并语音提示把棋子放回原位 |
+| **升变与确认** | `升变后`（或车/象/马）、`确认走子`、`再说一遍` | 兵升变选择、手动确认或重播上一句语音 |
 
 ---
 
