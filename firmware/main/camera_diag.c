@@ -109,10 +109,21 @@ esp_err_t camera_capture_jpeg(uint8_t **out, size_t *length) {
         s_inited = true;
         sensor_t *sensor = esp_camera_sensor_get();
         if (sensor != NULL) {
-            sensor->set_gainceiling(sensor, GAINCEILING_32X);
-            sensor->set_ae_level(sensor, 2);
+            sensor->set_whitebal(sensor, 1);
+            sensor->set_awb_gain(sensor, 1);
+            sensor->set_wb_mode(sensor, 0);
+            sensor->set_exposure_ctrl(sensor, 1);
             sensor->set_aec2(sensor, 1);
-            sensor->set_brightness(sensor, 1);
+            sensor->set_ae_level(sensor, 0);
+            sensor->set_gain_ctrl(sensor, 1);
+            sensor->set_gainceiling(sensor, GAINCEILING_8X);
+            sensor->set_brightness(sensor, 0);
+            sensor->set_contrast(sensor, 0);
+        }
+        /* Discard initial frames so OV2640 AWB/AEC can settle after init. */
+        for (int warm = 0; warm < 2; ++warm) {
+            camera_fb_t *discard = esp_camera_fb_get();
+            if (discard != NULL) esp_camera_fb_return(discard);
         }
     }
     if (s_active_fb != NULL) {
