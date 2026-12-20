@@ -13,6 +13,34 @@ static const char *TAG = "camera";
 #if BOARD_CAMERA_ENABLE_DVP
 #include "esp_camera.h"
 #include "sensor.h"
+#include "driver/i2c_master.h"
+
+static void log_sccb_i2c_scan(void) {
+    i2c_master_bus_config_t bus_cfg = {
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .i2c_port = I2C_NUM_1,
+        .sda_io_num = BOARD_CAMERA_PIN_SDA,
+        .scl_io_num = BOARD_CAMERA_PIN_SCL,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    i2c_master_bus_handle_t bus = NULL;
+    if (i2c_new_master_bus(&bus_cfg, &bus) != ESP_OK || bus == NULL) {
+        ESP_LOGW(TAG, "i2c scan bus init failed");
+        return;
+    }
+    int found = 0;
+    for (uint16_t addr = 0x08; addr < 0x78; ++addr) {
+        if (i2c_master_probe(bus, addr, 30) == ESP_OK) {
+            ESP_LOGI(TAG, "i2c scan found device at 0x%02x", addr);
+            found++;
+        }
+    }
+    if (found == 0) {
+        ESP_LOGW(TAG, "i2c scan found NO devices on SDA=%d SCL=%d", BOARD_CAMERA_PIN_SDA, BOARD_CAMERA_PIN_SCL);
+    }
+    i2c_del_master_bus(bus);
+}
 static bool s_inited;
 static camera_fb_t *s_active_fb;
 
@@ -68,8 +96,14 @@ esp_err_t camera_capture_jpeg(uint8_t **out, size_t *length) {
             .grab_mode = CAMERA_GRAB_LATEST,
         };
         esp_err_t err = esp_camera_init(&config);
+        if (err != ESP_OK && config.xclk_freq_hz > 10000000) {
+            ESP_LOGW(TAG, "camera init at %d Hz failed (%s), retrying at 10 MHz", config.xclk_freq_hz, esp_err_to_name(err));
+            config.xclk_freq_hz = 10000000;
+            err = esp_camera_init(&config);
+        }
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "camera init failed: %s", esp_err_to_name(err));
+            log_sccb_i2c_scan();
             return err;
         }
         s_inited = true;
