@@ -231,7 +231,7 @@ class CoachSession:
                 and previous.board_fen() != chess.STARTING_BOARD_FEN
             )
             if needs_restore:
-                self.restore_text = restore_instructions(previous, self.board)
+                self.restore_text = restore_instructions(previous, self.board, lang=self.config.language)
                 self.awaiting = "restore"
                 self.image_aligned = False
                 self._say(self._t("新开一局。", "New game. ") + self.restore_text)
@@ -319,7 +319,7 @@ class CoachSession:
             if isinstance(parsed, list):
                 self.candidates = parsed
                 self.awaiting = "promotion"
-                self._say("Which piece did you promote to?")
+                self._say(self._t("你想升变成什么棋子？", "Which piece did you promote to?"))
                 return self.public_state()
             self._commit_user_move(parsed)
             return self.public_state()
@@ -418,7 +418,12 @@ class CoachSession:
             points = [(float(point[0]), float(point[1])) for point in corners]
             self.calibration = BoardCalibration(corners=points, warp_size=self.config.warp_size)
             self._save_calibration()
-            self._say("Corners saved. The squares are labeled. Save the starting position when it looks right.")
+            self._say(
+                self._t(
+                    "角点已保存，方格已标好。确认对齐后保存初始开局参考图即可。",
+                    "Corners saved. The squares are labeled. Save the starting position when it looks right.",
+                )
+            )
             return self.public_state()
 
     def save_reference(self, image: np.ndarray) -> dict:
@@ -438,7 +443,12 @@ class CoachSession:
             self._save_calibration()
             image_path = self.data_dir / "reference.png"
             cv2.imwrite(str(image_path), warped)
-            self._say("Reference saved from the starting position. You can play.")
+            self._say(
+                self._t(
+                    "初始开局参考图已保存，可以开始下棋了。",
+                    "Reference saved from the starting position. You can play.",
+                )
+            )
             return self.public_state()
 
     def preview_frame(self, image: np.ndarray) -> dict:
@@ -508,7 +518,7 @@ class CoachSession:
             self.restore_text = restore_instructions(current, target)
             if current.board_fen() == target.board_fen():
                 self.restore_text = ""
-                self._say(f"Resumed game {cleaned_id}.")
+                self._say(self._t(f"已恢复棋局 {cleaned_id}。", f"Resumed game {cleaned_id}."))
             else:
                 self.awaiting = "restore"
                 self.image_aligned = False
@@ -919,9 +929,18 @@ class CoachSession:
                 scratch = self.board.copy(stack=False)
                 scratch.push(self.pending_ai)
                 names = ", ".join(scratch.san(move) for move in decision.moves)
-                self._say(f"I see more than one possible move: {names}.")
+                self._say(
+                    self._t(
+                        f"看到不止一种可能的走法：{names}。",
+                        f"I see more than one possible move: {names}.",
+                    )
+                )
             else:
-                self._say(decision.message or self.last_ai_speech or "Place the piece I asked for, then press the button.")
+                self._say(
+                    decision.message
+                    or self.last_ai_speech
+                    or self._t("请先把我要求的棋子摆好，再按一下按键。", "Place the piece I asked for, then press the button.")
+                )
         else:
             decision = decide_move(self.board, observation, self.config)
             if decision.status == "unique" and decision.moves:
@@ -932,7 +951,7 @@ class CoachSession:
                 self.awaiting = "promotion"
                 self._say(decision.message)
             elif decision.status == "unchanged":
-                self._say("I do not see a new move yet.")
+                self._say(self._t("还没看到新的走子变化。", "I do not see a new move yet."))
             elif decision.message:
                 self._say(decision.message)
         self.last_vision_ms = (time.perf_counter() - started) * 1000
@@ -1027,12 +1046,12 @@ class CoachSession:
                 elif len(self.candidates) == 1:
                     self._commit_user_move(self.candidates[0])
                 else:
-                    self._say("There is nothing waiting to confirm.")
+                    self._say(self._t("目前没有等待确认的走法。", "There is nothing waiting to confirm."))
             except ValueError as exc:
                 self._say(str(exc))
         elif action == "promotion":
             if self.awaiting != "promotion":
-                self._say("No promotion is waiting.")
+                self._say(self._t("当前没有需要升变的兵。", "No promotion is waiting."))
             else:
                 try:
                     letter = command["piece"]
@@ -1042,7 +1061,7 @@ class CoachSession:
                         if move.promotion and chess.piece_symbol(move.promotion) == letter
                     ]
                     if not chosen:
-                        self._say("Choose queen, rook, bishop, or knight.")
+                        self._say(self._t("请选择升变为后、车、象或马。", "Choose queen, rook, bishop, or knight."))
                     else:
                         self._commit_user_move(chosen[0])
                 except ValueError as exc:
@@ -1079,12 +1098,12 @@ class CoachSession:
         self.hint_stage = 0
         self.comment = ""
         if consumed == 0:
-            self._say("There is no move to take back.")
+            self._say(self._t("目前没有可以悔的棋。", "There is no move to take back."))
             return
-        self.restore_text = restore_instructions(physical, self.board)
+        self.restore_text = restore_instructions(physical, self.board, lang=self.config.language)
         self.awaiting = "restore"
         self.image_aligned = False
-        prefix = "I am taking back my move. " if plies == 1 else ""
+        prefix = self._t("我撤回刚才这步。", "I am taking back my move. ") if plies == 1 else ""
         self._say(prefix + self.restore_text)
 
     def _observe_locked(self, image: np.ndarray, force: bool) -> None:
@@ -1100,7 +1119,12 @@ class CoachSession:
             self.last_vision_ms = (time.perf_counter() - started) * 1000
             logger.info("vision_latency_ms=%.1f status=no_reference", self.last_vision_ms)
             if force:
-                self._say("I can't see the board yet. Show the whole board, then press again.")
+                self._say(
+                    self._t(
+                        "还看不到棋盘，请让整个棋盘入镜后再按一次。",
+                        "I can't see the board yet. Show the whole board, then press again.",
+                    )
+                )
             return
         assert self.settle is not None
         warped = self.calibration.warp(image)
@@ -1165,7 +1189,7 @@ class CoachSession:
             if len(promotions) > 1 and len({(move.from_square, move.to_square) for move in promotions}) == 1:
                 self.candidates = promotions
                 self.awaiting = "promotion"
-                self._say("Which piece did you promote to?")
+                self._say(self._t("你想升变成什么棋子？", "Which piece did you promote to?"))
                 return "promotion"
             if len(matches) == 1 and self.auto_commit:
                 self._adopt_frame(observation)
@@ -1176,10 +1200,20 @@ class CoachSession:
                 self.staged_user = matches[0] if len(matches) == 1 else None
                 self.awaiting = "ambiguous"
                 names = ", ".join(self.board.san(move) for move in self.candidates)
-                self._say(f"I see {names}. Confirm the move you played.")
+                self._say(
+                    self._t(
+                        f"看到可能是：{names}，请确认你走的哪一步。",
+                        f"I see {names}. Confirm the move you played.",
+                    )
+                )
                 return "ambiguous"
         if force:
-            self._say("That frame does not match the confirmed position yet.")
+            self._say(
+                self._t(
+                    "这张照片和当前确认的局面还对不上。",
+                    "That frame does not match the confirmed position yet.",
+                )
+            )
         return "waiting_alignment"
 
     def _observe_restore(self, observation: Observation) -> str:
@@ -1192,7 +1226,7 @@ class CoachSession:
                 self.last_confirmed_image = observation.warped.copy()
             self._finish_restore(by_camera=True)
             return "restored"
-        self._say("The pieces are not back yet. " + self.restore_text)
+        self._say(self._t("棋子还没放回原位。", "The pieces are not back yet. ") + self.restore_text)
         return "restore_waiting"
 
     def _observe_pending(self, observation: Observation) -> str:
@@ -1223,7 +1257,7 @@ class CoachSession:
         decision = decide_move(self.board, observation, self.config)
         if decision.status == "unchanged":
             if force:
-                self._say("I do not see a new move yet.")
+                self._say(self._t("还没看到新的走子变化。", "I do not see a new move yet."))
             return "unchanged"
         if decision.status == "inconsistent":
             self._say(decision.message)
@@ -1238,10 +1272,16 @@ class CoachSession:
             self.staged_user = decision.moves[0] if len(decision.moves) == 1 else None
             self.awaiting = "ambiguous"
             if len(decision.moves) == 1:
-                self._say(f"I see {self.board.san(decision.moves[0])}. Confirm if that is the move.")
+                san = self.board.san(decision.moves[0])
+                self._say(self._t(f"看到你走了 {san}，请确认是不是这步。", f"I see {san}. Confirm if that is the move."))
             else:
                 names = ", ".join(self.board.san(move) for move in decision.moves)
-                self._say(f"I see more than one possible move: {names}.")
+                self._say(
+                    self._t(
+                        f"看到不止一种可能的走法：{names}。",
+                        f"I see more than one possible move: {names}.",
+                    )
+                )
             return decision.status
         if decision.status == "unique" and decision.moves:
             if observation.warped is not None:
@@ -1532,14 +1572,20 @@ class CoachSession:
         move = self.last_user_move
         lines = self.engine.analyze(before)
         if not lines:
-            return "I could not analyze the position before that move."
+            return self._t("没法分析这步之前的局面。", "I could not analyze the position before that move.")
         best = lines[0]
         played = before.san(move)
         if played == best.san:
-            return f"{played} matches the engine line {line_summary(before, best.pv)}."
+            return self._t(
+                f"这步 {played} 正好和引擎主线一致：{line_summary(before, best.pv)}。",
+                f"{played} matches the engine line {line_summary(before, best.pv)}.",
+            )
         after = before.copy(stack=False)
         after.push(move)
         reply = self.engine.analyze(after)
+        if self._is_zh():
+            reply_text = f"对手的最佳应对通常是 {reply[0].san}。" if reply else ""
+            return f"你走了 {played}，更好的选择是 {best.san}，主线是 {line_summary(before, best.pv)}。{reply_text}"
         reply_text = f" The reply {reply[0].san} is the engine's idea." if reply else ""
         return (
             f"{played} was played instead of {best.san}. "
@@ -1548,19 +1594,26 @@ class CoachSession:
 
     def _threat_sentence(self, side: str) -> str:
         color = COLORS[side]
+        side_zh = "白方" if side == "white" else "黑方"
         if self.board.turn == color:
             lines = self.engine.analyze(self.board)
             if not lines:
-                return f"I do not see a forcing move for {side}."
-            return f"{side.title()} can play {lines[0].san}. The line runs {line_summary(self.board, lines[0].pv)}."
+                return self._t(f"暂时没看到{side_zh}有强制手段。", f"I do not see a forcing move for {side}.")
+            return self._t(
+                f"{side_zh}可以走 {lines[0].san}，后续变化：{line_summary(self.board, lines[0].pv)}。",
+                f"{side.title()} can play {lines[0].san}. The line runs {line_summary(self.board, lines[0].pv)}.",
+            )
         lines = self.engine.analyze(self.board)
         if lines and len(lines[0].pv) >= 2:
             scratch = self.board.copy(stack=False)
             first = scratch.san(lines[0].pv[0])
             scratch.push(lines[0].pv[0])
             second = scratch.san(lines[0].pv[1])
-            return f"In the main line, after {first}, {side.title()} can play {second}."
-        return f"I do not see an immediate threat from {side} in the engine line."
+            return self._t(
+                f"在主线里，走出 {first} 后，{side_zh}可能会走 {second}。",
+                f"In the main line, after {first}, {side.title()} can play {second}.",
+            )
+        return self._t(f"引擎主线里暂时没看到{side_zh}的直接威胁。", f"I do not see an immediate threat from {side} in the engine line.")
 
     def _what_if_pawn(self) -> str:
         captures = []
@@ -1578,7 +1631,7 @@ class CoachSession:
             if preferred:
                 captures = preferred
         if not captures:
-            return "I do not see a legal pawn capture in this position. The game is unchanged."
+            return self._t("当前局面没有合法的兵吃子，棋局不变。", "I do not see a legal pawn capture in this position. The game is unchanged.")
         return self._hypothetical(captures[0])
 
     def _what_if(self, text: str) -> str:
@@ -1590,23 +1643,26 @@ class CoachSession:
             try:
                 move = chess.Move.from_uci(text.replace(" ", ""))
             except ValueError:
-                return "I could not find that move in this position. The game is unchanged."
+                return self._t("当前局面里找不到这步棋，棋局不变。", "I could not find that move in this position. The game is unchanged.")
             if move not in self.board.legal_moves:
-                return "That move is not legal here. The game is unchanged."
+                return self._t("这步棋在当前局面不合法，棋局不变。", "That move is not legal here. The game is unchanged.")
         return self._hypothetical(move)
 
     def _hypothetical(self, move: chess.Move) -> str:
         if move not in self.board.legal_moves:
-            return "That move is not legal here. The game is unchanged."
+            return self._t("这步棋在当前局面不合法，棋局不变。", "That move is not legal here. The game is unchanged.")
         scratch = self.board.copy(stack=False)
         san = scratch.san(move)
         scratch.push(move)
         lines = self.engine.analyze(scratch)
         if not lines:
-            return f"If you play {san}, the game ends. The real position is unchanged."
-        return (
-            f"If you play {san}, the engine continues {line_summary(scratch, lines[0].pv)}. "
-            f"The evaluation is {lines[0].cp / 100:.1f} pawns for White. The real game is unchanged."
+            return self._t(f"如果走 {san}，棋局就结束了，当前实际局面不变。", f"If you play {san}, the game ends. The real position is unchanged.")
+        return self._t(
+            f"如果走 {san}，引擎后续会走 {line_summary(scratch, lines[0].pv)}，评估为白方 {lines[0].cp / 100:.1f} 个兵，实际局面不变。",
+            (
+                f"If you play {san}, the engine continues {line_summary(scratch, lines[0].pv)}. "
+                f"The evaluation is {lines[0].cp / 100:.1f} pawns for White. The real game is unchanged."
+            ),
         )
 
     def _converse(self, question: str) -> str:
@@ -1615,20 +1671,23 @@ class CoachSession:
         if cloud:
             return cloud
         if lines:
-            return (
-                "I am answering from the engine. "
-                f"The main line is {line_summary(self.board, lines[0].pv)}."
+            return self._t(
+                f"根据引擎计算，当前主线是 {line_summary(self.board, lines[0].pv)}。",
+                f"I am answering from the engine. The main line is {line_summary(self.board, lines[0].pv)}.",
             )
-        return "I can keep playing and hinting without a language model."
+        return self._t("没有大模型我也可以继续陪你下棋和给提示。", "I can keep playing and hinting without a language model.")
 
     def _mismatch_sentence(self, observed: chess.Move) -> str:
         assert self.pending_ai is not None
         wrong = self.board.copy(stack=False)
         wrong_name = wrong.san(observed)
         wrong.push(observed)
-        restore = restore_instructions(wrong, self.board)
-        expected = announce_move(self.board, self.pending_ai)
-        return f"That looks like {wrong_name}, which is not my move. {restore} Then {expected}"
+        restore = restore_instructions(wrong, self.board, lang=self.config.language)
+        expected = announce_move(self.board, self.pending_ai, lang=self.config.language)
+        return self._t(
+            f"这看起来像是 {wrong_name}，不是我要走的棋。{restore}然后{expected}",
+            f"That looks like {wrong_name}, which is not my move. {restore} Then {expected}",
+        )
 
     def _parse_move_text(self, text: str) -> chess.Move | list[chess.Move]:
         cleaned = text.strip()

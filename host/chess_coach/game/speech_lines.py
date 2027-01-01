@@ -101,10 +101,11 @@ def announce_move(board: chess.Board, move: chess.Move, possessive: str = "my", 
     )
 
 
-def restore_instructions(current: chess.Board, target: chess.Board) -> str:
+def restore_instructions(current: chess.Board, target: chess.Board, lang: str = "en") -> str:
     """Tell the player how to turn the physical position back into the target."""
+    zh = _is_zh(lang)
     if current.board_fen() == target.board_fen():
-        return "The pieces already match. No piece needs to move."
+        return "棋子已经对齐，不需要移动。" if zh else "The pieces already match. No piece needs to move."
     correct: set[int] = set()
     available: set[int] = set()
     for square in chess.SQUARES:
@@ -128,16 +129,25 @@ def restore_instructions(current: chess.Board, target: chess.Board) -> str:
                 donor = source
                 break
         if donor is None:
-            messages.append(f"Put the {piece_phrase(want)} back on {chess.square_name(square)}.")
+            if zh:
+                messages.append(f"请把{piece_phrase(want, lang='zh')}放回 {chess.square_name(square)}。")
+            else:
+                messages.append(f"Put the {piece_phrase(want)} back on {chess.square_name(square)}.")
             continue
         used.add(donor)
-        messages.append(
-            f"Move the {piece_phrase(want)} from {chess.square_name(donor)} "
-            f"back to {chess.square_name(square)}."
-        )
+        if zh:
+            messages.append(
+                f"请把{piece_phrase(want, lang='zh')}从 {chess.square_name(donor)} "
+                f"移回 {chess.square_name(square)}。"
+            )
+        else:
+            messages.append(
+                f"Move the {piece_phrase(want)} from {chess.square_name(donor)} "
+                f"back to {chess.square_name(square)}."
+            )
     if not messages:
-        return "Set the pieces back to the previous position."
-    return " ".join(messages)
+        return "请把棋子摆回上一个局面。" if zh else "Set the pieces back to the previous position."
+    return "".join(messages) if zh else " ".join(messages)
 
 
 def result_sentence(board: chess.Board, user_color: chess.Color, lang: str = "en") -> str:
