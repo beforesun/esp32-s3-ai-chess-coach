@@ -307,6 +307,19 @@ def create_app(config: AppConfig | None = None, session: CoachSession | None = N
         session.device.stop_record()
         return session.device.status()
 
+    def _transcribe_audio(payload: bytes) -> str:
+        text = ""
+        if session.conversation.config.deepseek_api_key.strip() or session.conversation.config.openai_api_key.strip():
+            text = (session.conversation.hear_words(payload) or "").strip()
+        if not text:
+            try:
+                text = transcribe(settings, payload)
+            except RuntimeError as exc:
+                if session.conversation.config.deepseek_api_key.strip() or session.conversation.config.openai_api_key.strip():
+                    return ""
+                raise ValueError(str(exc)) from exc
+        return text
+
     @app.post("/api/voice/audio")
     async def voice_audio(
         audio: UploadFile = File(...),
@@ -315,10 +328,7 @@ def create_app(config: AppConfig | None = None, session: CoachSession | None = N
         payload = await audio.read()
         text = transcript.strip()
         if not text:
-            try:
-                text = transcribe(settings, payload)
-            except RuntimeError as exc:
-                raise ValueError(str(exc)) from exc
+            text = _transcribe_audio(payload)
         return session.accept_voice(text, payload)
 
     @app.post("/api/voice/playback")
@@ -382,12 +392,7 @@ def create_app(config: AppConfig | None = None, session: CoachSession | None = N
             session.device.submit_audio(payload)
             if session.listening_paused and not session.expects_setup_answer():
                 raise ValueError("Listening is paused while a reply plays.")
-            if session.expects_setup_answer():
-                return session.accept_voice(session.conversation.hear_words(payload), payload)
-            try:
-                text = transcribe(settings, payload)
-            except RuntimeError as exc:
-                raise ValueError(str(exc)) from exc
+            text = _transcribe_audio(payload)
             return session.accept_voice(text, payload)
 
         return await asyncio.to_thread(hear)
