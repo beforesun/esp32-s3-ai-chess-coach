@@ -59,10 +59,10 @@ def _words(text: str) -> set[str]:
 def heard_color(text: str) -> str | None:
     words = _words(text)
     has_white = bool(words & {"white", "wight", "whyte", "wite"}) or any(
-        tok in text for tok in ("执白", "白棋", "白方", "选白", "要白")
+        tok in text for tok in ("执白", "直白", "只白", "值白", "白棋", "白方", "白子", "选白", "要白", "白")
     )
     has_black = bool(words & {"black", "dark"}) or any(
-        tok in text for tok in ("执黑", "黑棋", "黑方", "选黑", "要黑")
+        tok in text for tok in ("执黑", "直黑", "只黑", "值黑", "黑棋", "黑方", "黑子", "选黑", "要黑", "黑")
     )
     if has_white and has_black:
         return None
@@ -78,10 +78,10 @@ def heard_level(text: str) -> str | None:
     found = [
         name
         for name, group, zh_group in (
-            ("beginner", {"beginner", "begin", "beginer"}, ("新手", "入门", "初级")),
-            ("easy", {"easy", "easiest"}, ("简单",)),
-            ("medium", {"medium", "middle"}, ("中等", "普通", "中级")),
-            ("hard", {"hard", "heart", "harder"}, ("困难", "高手", "大师")),
+            ("beginner", {"beginner", "begin", "beginer"}, ("新手", "入门", "初级", "心手")),
+            ("easy", {"easy", "easiest"}, ("简单", "容易", "简短")),
+            ("medium", {"medium", "middle"}, ("中等", "普通", "中级", "中档", "重等")),
+            ("hard", {"hard", "heart", "harder"}, ("困难", "高手", "大师", "很难")),
         )
         if (words & group) or any(tok in text for tok in zh_group)
     ]
@@ -563,7 +563,8 @@ class CoachSession:
                 return {"action": "idle"}
             if hold:
                 return self._restart_from_button_locked()
-            if self.button_phase == "play":
+            if self.button_phase == "play" or self.pending_ai is not None or self.history:
+                self.button_phase = "play"
                 return {"action": "capture"}
             if self.button_phase == "idle":
                 self.button_phase = "ask_color"
