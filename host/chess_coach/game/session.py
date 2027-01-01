@@ -557,7 +557,9 @@ class CoachSession:
         """A press with no picture. Setup speaks immediately. A game asks for a photo."""
         with self._lock:
             if self._takeback_offer:
-                self._ask_and_listen("Say yes to take it back, or no to keep going.")
+                self._ask_and_listen(
+                    self._t("请说“悔棋”或“继续”。", "Say yes to take it back, or no to keep going.")
+                )
                 return {"action": "idle"}
             if hold:
                 return self._restart_from_button_locked()
@@ -565,7 +567,9 @@ class CoachSession:
                 return {"action": "capture"}
             if self.button_phase == "idle":
                 self.button_phase = "ask_color"
-                self._ask_and_listen("Hello. Do you want to play white or black?")
+                self._ask_and_listen(
+                    self._t("你好！你想执白还是执黑？", "Hello. Do you want to play white or black?")
+                )
             return {"action": "idle"}
 
     def _restart_from_button_locked(self) -> dict:
@@ -584,10 +588,11 @@ class CoachSession:
         self.button_phase = "ask_color"
         self._opening_photo = False
         self._listen_after_speech = False
+        msg = self._t("新开一局，你想执白还是执黑？", "New game. Do you want to play white or black?")
         if self.device.playback_active or self.device.action == "play":
-            self._restart_after_playback = "New game. Do you want to play white or black?"
+            self._restart_after_playback = msg
             return {"action": "idle"}
-        self._ask_and_listen("New game. Do you want to play white or black?")
+        self._ask_and_listen(msg)
         return {"action": "idle"}
 
     def on_button_frame(self, image: np.ndarray) -> dict:
@@ -596,7 +601,9 @@ class CoachSession:
                 self._accept_opening_photo(image)
             elif self.button_phase != "play":
                 if self.button_phase == "idle":
-                    self._ask_and_listen("Do you want to play white or black?")
+                    self._ask_and_listen(
+                        self._t("你想执白还是执黑？", "Do you want to play white or black?")
+                    )
                     self.button_phase = "ask_color"
             else:
                 self._button_look(image)
@@ -607,25 +614,35 @@ class CoachSession:
         self._say(text)
 
     def _take_setup_answer(self, transcript: str) -> None:
+        ask_color = self._t("请说“执白”或“执黑”。", "Say white or black.")
+        ask_level = self._t(
+            "请选择难度：新手、简单、中等，还是困难？",
+            "Say beginner, easy, medium, or hard.",
+        )
         if heard_setup_list(transcript):
             if self.button_phase == "ask_level":
-                self._ask_and_listen("Say beginner, easy, medium, or hard.")
+                self._ask_and_listen(ask_level)
             else:
-                self._ask_and_listen("Say white or black.")
+                self._ask_and_listen(ask_color)
             return
         if self.button_phase == "ask_color":
             color = heard_color(transcript)
             if color is None:
-                self._ask_and_listen("Say white or black.")
+                self._ask_and_listen(ask_color)
                 return
             self.setup_color = color
             self.button_phase = "ask_level"
-            self._ask_and_listen("Choose beginner, easy, medium, or hard.")
+            self._ask_and_listen(
+                self._t(
+                    "请选择难度：新手、简单、中等，还是困难？",
+                    "Choose beginner, easy, medium, or hard.",
+                )
+            )
             return
         if self.button_phase == "ask_level":
             level = heard_level(transcript)
             if level is None:
-                self._ask_and_listen("Say beginner, easy, medium, or hard.")
+                self._ask_and_listen(ask_level)
                 return
             self.setup_level = level
             self._begin_button_game()
@@ -650,10 +667,21 @@ class CoachSession:
         self._listen_after_speech = False
         self._opening_photo = False
         color = "white" if self.user_color == chess.WHITE else "black"
+        color_zh = "白" if self.user_color == chess.WHITE else "黑"
         if self.user_color == chess.BLACK:
-            self._start_ai_turn(prefix=f"You play {color} on {self.difficulty}. ")
+            self._start_ai_turn(
+                prefix=self._t(
+                    f"你执{color_zh}，{self._level_zh(self.difficulty)}难度。",
+                    f"You play {color} on {self.difficulty}. ",
+                )
+            )
             return
-        self._say(f"You play {color} on {self.difficulty}. Your move.")
+        self._say(
+            self._t(
+                f"你执{color_zh}，{self._level_zh(self.difficulty)}难度，请走棋。",
+                f"You play {color} on {self.difficulty}. Your move.",
+            )
+        )
 
     def _accept_opening_photo(self, image: np.ndarray, speak: bool = True) -> None:
         if self.config.llm_provider in {"gemini", "deepseek"}:
@@ -663,19 +691,35 @@ class CoachSession:
             if seen.status == "unchanged" and self.board.board_fen() == chess.STARTING_BOARD_FEN:
                 if speak:
                     color = "white" if self.user_color == chess.WHITE else "black"
-                    self._say(f"I see the starting position. You play {color}. Your move.")
+                    color_zh = "白" if self.user_color == chess.WHITE else "黑"
+                    self._say(
+                        self._t(
+                            f"看到初始棋局了，你执{color_zh}，请走棋。",
+                            f"I see the starting position. You play {color}. Your move.",
+                        )
+                    )
                 return
             if seen.status in {"unique", "reply_only", "promotion", "ambiguous"}:
                 self._apply_seen_position(text)
                 return
             if speak:
-                self._say("I looked at the picture and could not read the pieces. Show the whole board and press again.")
+                self._say(
+                    self._t(
+                        "照片里没看清棋子，请让整个棋盘完整入镜后再按一次。",
+                        "I looked at the picture and could not read the pieces. Show the whole board and press again.",
+                    )
+                )
             return
         if self.calibration is None:
             found = calibrate_starting_view(image, self.config.warp_size)
             if found is None:
                 if speak:
-                    self._say("I can't see the starting position. Show the whole board, then press again.")
+                    self._say(
+                        self._t(
+                            "还没看清初始棋局，请让整个棋盘入镜后再按一次。",
+                            "I can't see the starting position. Show the whole board, then press again.",
+                        )
+                    )
                 return
             self.calibration = found
         else:
@@ -683,7 +727,12 @@ class CoachSession:
                 self.calibration.fit_reference(image)
             except ValueError:
                 if speak:
-                    self._say("I see the board. Set the pieces to the starting position and press again.")
+                    self._say(
+                        self._t(
+                            "看到棋盘了，请把棋子摆成开局初始位置后再按一次。",
+                            "I see the board. Set the pieces to the starting position and press again.",
+                        )
+                    )
                 return
         warped = self.calibration.warp(image)
         self.reference_image = warped
