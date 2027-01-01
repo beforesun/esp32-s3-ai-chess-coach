@@ -103,11 +103,16 @@ def _to_board_rate(raw: bytes, rate_out: int = 16000, gain: float = 1.0) -> byte
         samples = samples.reshape(-1, channels)[:, 0]
     if rate != rate_out and len(samples) > 1:
         target = max(1, int(len(samples) * rate_out / rate))
-        indexes = np.linspace(0, len(samples) - 1, target).astype(np.int32)
-        samples = samples[indexes]
-    if gain < 0.999:
-        scaled = np.clip(samples.astype(np.float32) * gain, -32767, 32767)
-        samples = scaled.astype(np.int16)
+        grid = np.linspace(0, len(samples) - 1, target)
+        samples = np.interp(grid, np.arange(len(samples)), samples.astype(np.float32)).astype(np.int16)
+    peak = int(np.max(np.abs(samples))) if len(samples) else 0
+    if peak > 0:
+        # Never boost above 1.0x; only attenuate peaks so small USB speakers stay clean.
+        norm = min(1.0, 14000.0 / peak)
+        effective_gain = norm * gain
+        if abs(effective_gain - 1.0) > 0.01:
+            scaled = np.clip(samples.astype(np.float32) * effective_gain, -32767, 32767)
+            samples = scaled.astype(np.int16)
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as handle:
         handle.setnchannels(1)

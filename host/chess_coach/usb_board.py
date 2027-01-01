@@ -14,7 +14,9 @@ def _read_marker(port: serial.Serial, timeout_s: float = 20) -> tuple[str, int, 
     deadline = time.time() + timeout_s
     buffer = b""
     while time.time() < deadline:
-        buffer += port.read(256)
+        chunk = port.read(4096)
+        if chunk:
+            buffer += chunk
         if b"@@" not in buffer:
             continue
         for marker in (b"@@JPEG ", b"@@WAV "):
@@ -33,25 +35,45 @@ def _read_marker(port: serial.Serial, timeout_s: float = 20) -> tuple[str, int, 
     raise TimeoutError("The board did not answer on the USB serial port.")
 
 
+def _read_binary_payload(port: serial.Serial, size: int, already: bytes, timeout_s: float = 25) -> bytes:
+    import time
+
+    # ESP-IDF's console stdout translates 0x0a (\n) into 0x0d 0x0a (\r\n),
+    # so binary transfers arrive slightly larger than the declared length.
+    # Read until the firmware's @@END sentinel and undo CRLF translation.
+    buffer = already
+    deadline = time.time() + timeout_s
+    while time.time() < deadline and b"@@END" not in buffer:
+        chunk = port.read(4096)
+        if chunk:
+            buffer += chunk
+        elif len(buffer) >= size and (b"\r\n@@END" in buffer or b"\n@@END" in buffer):
+            break
+    end = buffer.find(b"\r\n@@END")
+    if end < 0:
+        end = buffer.find(b"\n@@END")
+    if end < 0:
+        end = buffer.find(b"@@END")
+    raw = buffer[:end] if end >= 0 else buffer
+    if len(raw) > size and b"\r\n" in raw:
+        raw = raw.replace(b"\r\n", b"\n")
+    return raw[:size]
+
+
 def command(port_name: str, command_text: str, out: Path | None = None) -> str:
     import time
 
     port = serial.Serial(port_name, 115200, timeout=0.2)
     # Opening the port resets the board. Wait until the firmware says it is ready.
     ready = b""
-    deadline = time.time() + 8
+    deadline = time.time() + 4
     while time.time() < deadline and b"coach-ready" not in ready:
         ready += port.read(512)
+    port.reset_input_buffer()
     port.write((command_text.strip() + "\n").encode())
     kind, size, already = _read_marker(port)
     if size:
-        payload = already
-        while len(payload) < size:
-            chunk = port.read(size - len(payload))
-            if not chunk:
-                break
-            payload += chunk
-        payload = payload[:size]
+        payload = _read_binary_payload(port, size, already)
         if out is not None:
             out.write_bytes(payload)
         port.close()
