@@ -266,7 +266,11 @@ class Conversation:
             return None
         prompt = chess_context(board, history, question, lines)
         if self.config.language.lower().startswith("zh"):
-            prompt += "\n请用自然、亲切的口语中文简短回答（2到3句话以内），棋步格位可保留如 e4、Nf3 便于听清。"
+            prompt += (
+                "\n请用自然、亲切的口语中文简短回答（2到3句话以内），"
+                "避免重复“最稳”“挺稳”等套话，尽量用中文表达开局名称。"
+                "棋步格位可保留如 e4、Nf3、Bg2 便于听清。"
+            )
         try:
             if self.config.llm_provider == "ollama":
                 text = self._ask_ollama(prompt)
@@ -281,7 +285,7 @@ class Conversation:
             return None
         if not text:
             return None
-        return validate_speech(board, text.strip())
+        return validate_speech(board, text.strip(), lang=self.config.language)
 
     def _ask_ollama(self, prompt: str) -> str:
         response = _HTTP.post(
@@ -303,8 +307,9 @@ class Conversation:
         """One short spoken reply. Empty if neither model answers in time."""
         if self.config.language.lower().startswith("zh"):
             instruction = (
-                "请像坐在棋盘对面的棋友一样，用自然、温暖的口语中文说一到两句简短点评。"
-                "不要像机器念稿，不要说“已确认”或“引擎偏好”。"
+                "请像坐在棋盘对面的中文棋友一样，用自然、有变化的口语说一两句简短点评（不超过35个字）。"
+                "严禁使用套话或重复词：不要说“挺稳”“挺稳当”“很扎实”“看着就让人放心”“中规中矩”“已确认”“引擎偏好”。"
+                "尽量结合这步棋的实际意图（如争中心、出子、护王、吃子、反击、威胁等）换着花样表达。"
                 "只基于下面的事实；如果事实要求询问是否悔棋，就只问是否悔棋，不要提前报出下一步走法。\n"
                 f"{facts}"
             )
@@ -325,6 +330,7 @@ class Conversation:
                 {
                     "model": model,
                     "thinking": {"type": "disabled"},
+                    "temperature": 0.9,
                     "messages": [{"role": "user", "content": instruction}],
                     "max_tokens": 120,
                 },

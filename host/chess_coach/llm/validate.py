@@ -17,8 +17,17 @@ def _looks_like_move(token: str) -> bool:
     return any(char.isdigit() for char in token) and any(char in "abcdefgh" for char in token.lower())
 
 
-def validate_speech(board: chess.Board, text: str) -> str:
-    """Keep a move in the spoken text only when python-chess accepts it."""
+def validate_speech(board: chess.Board, text: str, lang: str = "en") -> str:
+    """Keep a move in the spoken text only when python-chess accepts it.
+
+    In Chinese coaching prose, models frequently mention plain target squares
+    (e.g. '护住 d5') and multi-move plans (e.g. '准备 g3、Bg2、O-O') that are
+    not legal on the current half-move yet. Never mangle those into English
+    'an illegal move' tokens.
+    """
+    if lang.lower().startswith("zh"):
+        return text
+
     scratch = board.copy(stack=False)
 
     def replace(match: re.Match[str]) -> str:

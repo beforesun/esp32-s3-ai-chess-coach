@@ -155,7 +155,23 @@ class CoachSession:
     last_vision_ms: float | None = None
     last_voice_ms: float | None = None
     game_id: str = ""
+    _recent_reactions: list[str] = field(default_factory=list)
     _lock: threading.RLock = field(default_factory=threading.RLock)
+
+    def _is_zh(self) -> bool:
+        return self.config.language.lower().startswith("zh")
+
+    def _t(self, zh: str, en: str) -> str:
+        return zh if self._is_zh() else en
+
+    def _level_zh(self, difficulty: str) -> str:
+        return {"beginner": "新手", "easy": "简单", "medium": "中等", "hard": "困难"}.get(difficulty, difficulty)
+
+    def _mode_zh(self, mode: str) -> str:
+        return {"opponent": "对弈", "coach": "教练"}.get(mode, mode)
+
+    def _freq_zh(self, frequency: str) -> str:
+        return {"off": "关闭", "mistakes": "仅失误", "often": "经常"}.get(frequency, frequency)
 
     def __post_init__(self) -> None:
         self.auto_commit = self.config.auto_commit
@@ -164,6 +180,8 @@ class CoachSession:
         self.difficulty = self.config.default_difficulty
         self.comment_frequency = self.config.default_comment_frequency
         self.user_color = COLORS.get(self.config.default_user_color, chess.WHITE)
+        if self._is_zh():
+            self.speech = "请摆好初始棋局，然后走你的第一步。"
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._load_calibration()
 
@@ -200,6 +218,7 @@ class CoachSession:
             self.hint_stage = 0
             self.last_user_before = None
             self.last_user_move = None
+            self._recent_reactions.clear()
             self.game_id = uuid.uuid4().hex[:8]
             self.button_phase = "play"
             self._listen_after_speech = False
@@ -215,12 +234,17 @@ class CoachSession:
                 self.restore_text = restore_instructions(previous, self.board)
                 self.awaiting = "restore"
                 self.image_aligned = False
-                self._say("New game. " + self.restore_text)
+                self._say(self._t("新开一局。", "New game. ") + self.restore_text)
             elif self.user_color == chess.BLACK:
                 self._start_ai_turn()
             else:
                 self.awaiting = "user"
-                self._say(f"New game. You play white on {difficulty}. Your move.")
+                self._say(
+                    self._t(
+                        f"新开一局，你执白，{self._level_zh(difficulty)}难度，请走棋。",
+                        f"New game. You play white on {difficulty}. Your move.",
+                    )
+                )
             return self.public_state()
 
     def stage_move(self, text: str) -> dict:
@@ -230,11 +254,17 @@ class CoachSession:
             if isinstance(parsed, list):
                 self.candidates = parsed
                 self.awaiting = "promotion"
-                self._say("Which piece did you promote to?")
+                self._say(self._t("你想升变成什么棋子？", "Which piece did you promote to?"))
                 return self.public_state()
             self.staged_user = parsed
             self.candidates = [parsed]
-            self._say(f"I have {self.board.san(parsed)} ready. Confirm my reading of your move.")
+            san = self.board.san(parsed)
+            self._say(
+                self._t(
+                    f"我识别到你走了 {san}，请确认。",
+                    f"I have {san} ready. Confirm my reading of your move.",
+                )
+            )
             return self.public_state()
 
     def play_move(self, text: str) -> dict:
@@ -245,7 +275,7 @@ class CoachSession:
             if isinstance(parsed, list):
                 self.candidates = parsed
                 self.awaiting = "promotion"
-                self._say("Which piece did you promote to?")
+                self._say(self._t("你想升变成什么棋子？", "Which piece did you promote to?"))
                 return self.public_state()
             self._commit_user_move(parsed)
             return self.public_state()
@@ -310,7 +340,7 @@ class CoachSession:
             if difficulty not in self.config.levels:
                 raise ValueError("Difficulty must be beginner, easy, medium, or hard.")
             self.difficulty = difficulty
-            self._say(f"Difficulty is now {difficulty}.")
+            self._say(self._t(f"难度已调整为{self._level_zh(difficulty)}。", f"Difficulty is now {difficulty}."))
             return self.public_state()
 
     def set_mode(self, mode: str) -> dict:
@@ -320,7 +350,7 @@ class CoachSession:
             self.mode = mode
             if mode == "opponent":
                 self.comment = ""
-            self._say(f"Switched to {mode} mode. The position is unchanged.")
+            self._say(self._t(f"已切换到{self._mode_zh(mode)}模式，当前棋局不变。", f"Switched to {mode} mode. The position is unchanged."))
             return self.public_state()
 
     def set_comment_frequency(self, frequency: str) -> dict:
@@ -328,13 +358,16 @@ class CoachSession:
             if frequency not in {"off", "mistakes", "often"}:
                 raise ValueError("Comment frequency must be off, mistakes, or often.")
             self.comment_frequency = frequency
-            self._say(f"Comments are set to {frequency}.")
+            self._say(self._t(f"点评频率已设为{self._freq_zh(frequency)}。", f"Comments are set to {frequency}."))
             return self.public_state()
 
     def set_auto_commit(self, enabled: bool) -> dict:
         with self._lock:
             self.auto_commit = bool(enabled)
-            self._say("Confident camera moves will commit." if enabled else "Camera moves wait for confirmation.")
+            if enabled:
+                self._say(self._t("已开启自动确认：清晰的拍照走子会直接落子。", "Confident camera moves will commit."))
+            else:
+                self._say(self._t("已关闭自动确认：拍照走子会先等待你确认。", "Camera moves wait for confirmation."))
             return self.public_state()
 
     def hint(self) -> dict:
@@ -345,11 +378,11 @@ class CoachSession:
     def repeat(self) -> dict:
         with self._lock:
             if self.pending_ai is not None:
-                self._say(self.last_ai_speech or announce_move(self.board, self.pending_ai))
+                self._say(self.last_ai_speech or announce_move(self.board, self.pending_ai, lang=self.config.language))
             elif self.last_ai_speech:
                 self._say(self.last_ai_speech)
             else:
-                self._say("I have not played a move yet.")
+                self._say(self._t("我还没有走过棋。", "I have not played a move yet."))
             return self.public_state()
 
     def takeback(self, plies: int) -> dict:
@@ -866,22 +899,25 @@ class CoachSession:
         action = command["action"]
         if action == "difficulty":
             self.difficulty = command["difficulty"]
-            self._say(f"Difficulty is now {self.difficulty}.")
+            self._say(self._t(f"难度已调整为{self._level_zh(self.difficulty)}。", f"Difficulty is now {self.difficulty}."))
         elif action == "mode":
             self.mode = command["mode"]
             if self.mode == "opponent":
                 self.comment = ""
-            self._say(f"Switched to {self.mode} mode. The position is unchanged.")
+            self._say(self._t(f"已切换到{self._mode_zh(self.mode)}模式，当前棋局不变。", f"Switched to {self.mode} mode. The position is unchanged."))
         elif action == "hint":
             self._say(self._hint_sentence())
         elif action == "repeat":
-            self._say(self.last_ai_speech or "I have not played a move yet.")
+            if self.pending_ai is not None:
+                self._say(self.last_ai_speech or announce_move(self.board, self.pending_ai, lang=self.config.language))
+            else:
+                self._say(self.last_ai_speech or self._t("我还没有走过棋。", "I have not played a move yet."))
         elif action == "takeback":
             # takeback acquires the lock; call the inner path instead.
             self._takeback_unlocked(int(command["plies"]))
         elif action == "check":
             if self.last_frame is None:
-                self._say("Capture a frame, then ask me to check the move.")
+                self._say(self._t("请先拍一张棋盘照片，再让我帮你核对走法。", "Capture a frame, then ask me to check the move."))
             else:
                 self._observe_locked(self.last_frame, force=True)
         elif action == "confirm":
@@ -1151,7 +1187,7 @@ class CoachSession:
             self.awaiting = "game_over"
             self.pending_ai = None
             spoken = f"{self.comment} " if self.mode == "coach" and self.comment else ""
-            self._say(spoken + result_sentence(self.board, self.user_color))
+            self._say(spoken + result_sentence(self.board, self.user_color, lang=self.config.language))
             return
         if self.board.turn == self.user_color:
             self.awaiting = "user"
@@ -1172,11 +1208,11 @@ class CoachSession:
         self.image_aligned = from_camera
         if self.board.is_game_over():
             self.awaiting = "game_over"
-            self._say(result_sentence(self.board, self.user_color))
+            self._say(result_sentence(self.board, self.user_color, lang=self.config.language))
             return
         self.awaiting = "user"
         if announce:
-            self._say(f"I see {san}. Your move.")
+            self._say(self._t(f"看到了 {san}，轮到你了。", f"I see {san}. Your move."))
 
     def _start_ai_turn(self, prefix: str = "") -> None:
         lang = self.config.language
@@ -1210,6 +1246,41 @@ class CoachSession:
         sign = 1 if self.user_color == chess.WHITE else -1
         return sign * (cp_before - cp_after)
 
+    def _describe_move_zh(self, before: chess.Board, move: chess.Move, san: str) -> str:
+        piece = before.piece_at(move.from_square)
+        names = {
+            chess.PAWN: "兵",
+            chess.KNIGHT: "马",
+            chess.BISHOP: "象",
+            chess.ROOK: "车",
+            chess.QUEEN: "后",
+            chess.KING: "王",
+        }
+        tags: list[str] = []
+        if before.is_castling(move):
+            tags.append("王车易位保护王的安全")
+        if before.gives_check(move):
+            tags.append("将军")
+        if before.is_capture(move):
+            victim = before.piece_at(move.to_square)
+            if victim is not None:
+                tags.append(f"吃掉了对方的{names.get(victim.piece_type, '棋子')}")
+            else:
+                tags.append("吃子")
+        if piece is not None:
+            sq = chess.square_name(move.to_square)
+            if piece.piece_type == chess.PAWN and sq in {"d4", "e4", "d5", "e5"}:
+                tags.append("抢占中心")
+            elif piece.piece_type in {chess.KNIGHT, chess.BISHOP}:
+                start_rank = 0 if piece.color == chess.WHITE else 7
+                if chess.square_rank(move.from_square) == start_rank:
+                    tags.append(f"出动{names[piece.piece_type]}参与作战")
+            elif piece.piece_type == chess.PAWN:
+                tags.append("推进兵线打开线路")
+        move_no = before.fullmove_number
+        detail = "，".join(tags) if tags else "调整棋子位置"
+        return f"第 {move_no} 回合，玩家走了 {san}（{detail}）"
+
     def _friendly_reaction(
         self,
         before: chess.Board,
@@ -1221,35 +1292,67 @@ class CoachSession:
     ) -> str:
         drop = self._player_drop(before, cp_before, cp_after=cp_after)
         pawns = abs(drop) / 100
-        is_zh = self.config.language.lower().startswith("zh")
+        is_zh = self._is_zh()
+        recent_note = ""
+        if is_zh and self._recent_reactions:
+            joined = "；".join(self._recent_reactions[-4:])
+            recent_note = f"\n最近说过的点评（请换一种全新的说法和角度，不要重复）：{joined}"
         if ask_takeback:
             facts = (
-                f"The player just played {san}. It is a serious mistake, about {pawns:.1f} pawns worse. "
-                f"A stronger move was {best_san}. Ask if they want to take it back, and wait for yes or no."
+                f"{self._describe_move_zh(before, before.parse_san(san), san)}。"
+                f"这是一步比较大的失误，大约亏了 {pawns:.1f} 个兵，更好的选择是 {best_san}。"
+                f"请用中文询问玩家是否要悔棋，等待对方回答是或否。"
+                if is_zh
+                else (
+                    f"The player just played {san}. It is a serious mistake, about {pawns:.1f} pawns worse. "
+                    f"A stronger move was {best_san}. Ask if they want to take it back, and wait for yes or no."
+                )
             )
             fallback = (
-                f"这步 {san} 风险很大，走 {best_san} 会稳健很多。要悔棋吗？"
+                f"这步 {san} 风险很大，走 {best_san} 会更好。要悔棋吗？"
                 if is_zh
                 else f"{san} is a serious mistake. {best_san} was much safer. Want to take it back? Yes or no."
             )
         elif drop >= self.config.mistake_cp:
             facts = (
-                f"The player just played {san}. It is a poor choice, about {pawns:.1f} pawns worse. "
-                f"A stronger move was {best_san}. Say why in plain words."
+                f"{self._describe_move_zh(before, before.parse_san(san), san)}。"
+                f"这步有些吃亏，大约亏了 {pawns:.1f} 个兵，更好的走法是 {best_san}。"
+                f"请用通俗中文点出问题所在。{recent_note}"
+                if is_zh
+                else (
+                    f"The player just played {san}. It is a poor choice, about {pawns:.1f} pawns worse. "
+                    f"A stronger move was {best_san}. Say why in plain words."
+                )
             )
             fallback = (
-                f"这步 {san} 有点吃亏，走 {best_san} 会更扎实。"
+                f"这步 {san} 有点吃亏，走 {best_san} 会更好。"
                 if is_zh
                 else f"{san} leaves you worse off. {best_san} was the sturdier try."
             )
         else:
             facts = (
-                f"The player just played {san}. It is a reasonable move. "
-                f"Mention it casually in fresh wording."
+                f"{self._describe_move_zh(before, before.parse_san(san), san)}。"
+                f"这是一步合理的走法（最佳参考：{best_san or san}）。"
+                f"请顺着棋局意图自然地回应一句。{recent_note}"
+                if is_zh
+                else (
+                    f"The player just played {san}. It is a reasonable move. "
+                    f"Mention it casually in fresh wording."
+                )
             )
-            fallback = f"好的，你走了 {san}。" if is_zh else f"All right, {san}."
-        spoken = self.conversation.friendly_line(facts)
-        return spoken or fallback
+            zh_fallbacks = [
+                f"好，你走了 {san}。",
+                f"明白，{san} 挺有想法。",
+                f"嗯，我看到 {san} 了。",
+                f"收到，{san}。",
+            ]
+            fallback = zh_fallbacks[len(self.history) % len(zh_fallbacks)] if is_zh else f"All right, {san}."
+        spoken = (self.conversation.friendly_line(facts) or fallback).strip()
+        if spoken:
+            self._recent_reactions.append(spoken)
+            if len(self._recent_reactions) > 6:
+                self._recent_reactions = self._recent_reactions[-6:]
+        return spoken
 
     def _answer_takeback(self, transcript: str) -> None:
         words = set(re.findall(r"[a-z']+", transcript.lower()))
@@ -1281,13 +1384,13 @@ class CoachSession:
         self.image_aligned = by_camera
         if self.board.is_game_over():
             self.awaiting = "game_over"
-            self._say(result_sentence(self.board, self.user_color))
+            self._say(result_sentence(self.board, self.user_color, lang=self.config.language))
             return
         if self.board.turn != self.user_color:
-            self._start_ai_turn(prefix="The position is restored. ")
+            self._start_ai_turn(prefix=self._t("棋盘已恢复。", "The position is restored. "))
             return
         self.awaiting = "user"
-        self._say("The position is restored. Your move.")
+        self._say(self._t("棋盘已恢复，请走棋。", "The position is restored. Your move."))
 
     def _comment_after(
         self,
@@ -1319,16 +1422,16 @@ class CoachSession:
 
     def _hint_sentence(self) -> str:
         if self.board.turn != self.user_color or self.awaiting not in {"user", "ambiguous"}:
-            return "Hints wait until it is your turn and the board is settled."
+            return self._t("轮到你且棋子放稳后，再要提示吧。", "Hints wait until it is your turn and the board is settled.")
         lines = self.engine.analyze(self.board)
         if not lines:
-            return "I do not have a suggestion in this position."
+            return self._t("当前局面暂时没有建议走法。", "I do not have a suggestion in this position.")
         self.hint_stage = min(3, self.hint_stage + 1)
         return hint_text(self.board, lines[0].move, self.hint_stage, lang=self.config.language)
 
     def _why_sentence(self) -> str:
         if self.last_user_before is None or self.last_user_move is None:
-            return "Play a move first, and I will compare it with the engine."
+            return self._t("你先走一步棋，我再帮你和引擎走法对比。", "Play a move first, and I will compare it with the engine.")
         before = chess.Board(self.last_user_before)
         move = self.last_user_move
         lines = self.engine.analyze(before)

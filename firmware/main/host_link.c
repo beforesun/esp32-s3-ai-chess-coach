@@ -21,18 +21,26 @@ static const char *TAG = "host";
 static char s_response[768];
 static int s_response_len;
 static volatile bool s_button_click;
-static volatile bool s_button_hold;
+static volatile bool s_button_double;
+static volatile bool s_button_talk;
 static TaskHandle_t s_host_task;
-/* 15 ms samples. Five seconds held down restarts the game. */
-static const int BUTTON_HOLD_TICKS = 5000 / 15;
+/* 15 ms samples:
+ * - Short single press (< 500 ms): capture / confirm move.
+ * - Double click (two presses within 350 ms): repeat last coach speech.
+ * - Hold (>= 500 ms): beep and record a voice question/command (4 s).
+ */
+static const int BUTTON_HOLD_TICKS = 500 / 15;
+static const int BUTTON_DOUBLE_CLICK_TICKS = 350 / 15;
 
 static void button_task(void *arg) {
     (void)arg;
     int low = 0;
     int high = 0;
     int held_ticks = 0;
+    int wait_second_ticks = 0;
     bool held = false;
     bool hold_sent = false;
+    bool pending_single = false;
     while (expander_prepare() != ESP_OK) vTaskDelay(pdMS_TO_TICKS(500));
     while (true) {
         if (expander_button_down()) {
@@ -51,22 +59,41 @@ static void button_task(void *arg) {
             held_ticks++;
             if (!hold_sent && held_ticks >= BUTTON_HOLD_TICKS) {
                 hold_sent = true;
-                s_button_hold = true;
-                if (s_host_task != NULL) xTaskNotifyGive(s_host_task);
-                ESP_LOGI(TAG, "button hold");
+                pending_single = false;
+                wait_second_ticks = 0;
+                if (!audio_is_playing()) {
+                    s_button_talk = true;
+                    if (s_host_task != NULL) xTaskNotifyGive(s_host_task);
+                    ESP_LOGI(TAG, "button hold -> voice talk");
+                }
             }
         }
         if (held && high >= 3) {
             held = false;
             if (!hold_sent) {
+                if (pending_single) {
+                    pending_single = false;
+                    wait_second_ticks = 0;
+                    s_button_double = true;
+                    if (s_host_task != NULL) xTaskNotifyGive(s_host_task);
+                    ESP_LOGI(TAG, "button double click -> repeat");
+                } else {
+                    pending_single = true;
+                    wait_second_ticks = BUTTON_DOUBLE_CLICK_TICKS;
+                }
+            }
+            hold_sent = false;
+            held_ticks = 0;
+        }
+        if (!held && pending_single) {
+            if (--wait_second_ticks <= 0) {
+                pending_single = false;
                 if (!audio_is_playing()) {
                     s_button_click = true;
                     if (s_host_task != NULL) xTaskNotifyGive(s_host_task);
                 }
-                ESP_LOGI(TAG, "button click");
+                ESP_LOGI(TAG, "button single click -> capture/confirm");
             }
-            hold_sent = false;
-            held_ticks = 0;
         }
         vTaskDelay(pdMS_TO_TICKS(15));
     }
@@ -178,6 +205,37 @@ static void upload_frame_to(const char *path) {
 
 static void upload_frame(void) { upload_frame_to("/api/device/frame"); }
 
+static void play_start_beep(void) {
+    /* Soft 120 ms 880 Hz beep so the user knows microphone recording started. */
+    const int rate = 16000;
+    const int samples = rate * 12 / 100;
+    size_t length = 44 + (size_t)samples * 2;
+    uint8_t *wav = calloc(1, length);
+    if (wav == NULL) return;
+    memcpy(wav, "RIFF", 4);
+    uint32_t chunk = (uint32_t)(length - 8);
+    memcpy(wav + 4, &chunk, 4);
+    memcpy(wav + 8, "WAVEfmt ", 8);
+    uint32_t fmt = 16, byte_rate = (uint32_t)rate * 2;
+    uint16_t format = 1, channels = 1, block = 2, bits = 16;
+    memcpy(wav + 16, &fmt, 4);
+    memcpy(wav + 20, &format, 2);
+    memcpy(wav + 22, &channels, 2);
+    memcpy(wav + 24, &rate, 4);
+    memcpy(wav + 28, &byte_rate, 4);
+    memcpy(wav + 32, &block, 2);
+    memcpy(wav + 34, &bits, 2);
+    memcpy(wav + 36, "data", 4);
+    uint32_t data = (uint32_t)samples * 2;
+    memcpy(wav + 40, &data, 4);
+    int16_t *pcm = (int16_t *)(wav + 44);
+    for (int i = 0; i < samples; ++i) {
+        pcm[i] = (i / 9) % 2 ? 2500 : -2500;
+    }
+    audio_play_wav(wav, length);
+    free(wav);
+}
+
 static void upload_audio(void) {
     if (audio_is_playing()) return;
     if (!board_audio_i2s_ready()) {
@@ -288,12 +346,22 @@ void host_link_task(void *arg) {
             if (say_hello() == ESP_OK) announced = true;
         }
         /* Service button events immediately before polling /pending for <20ms responsiveness. */
-        if (s_button_hold) {
-            s_button_hold = false;
+        if (s_button_talk && !audio_is_playing()) {
+            s_button_talk = false;
             s_button_click = false;
-            const char *hold_body = "{\"hold\":true}";
-            request("/api/device/button", HTTP_METHOD_POST, "application/json",
-                     (const uint8_t *)hold_body, strlen(hold_body), 8000);
+            s_button_double = false;
+            if (board_audio_i2s_ready()) {
+                play_start_beep();
+                upload_audio();
+            } else {
+                post_unable("record", board_audio_reason());
+            }
+            continue;
+        }
+        if (s_button_double) {
+            s_button_double = false;
+            s_button_click = false;
+            request("/api/game/repeat", HTTP_METHOD_POST, "application/json", (const uint8_t *)"{}", 2, 8000);
             continue;
         }
         if (s_button_click && !audio_is_playing()) {
