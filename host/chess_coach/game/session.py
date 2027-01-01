@@ -749,16 +749,32 @@ class CoachSession:
         if not speak:
             return
         color = "white" if self.user_color == chess.WHITE else "black"
+        color_zh = "白" if self.user_color == chess.WHITE else "黑"
         if self.user_color == chess.BLACK:
-            self._start_ai_turn(prefix=f"You play {color} on {self.difficulty}. ")
+            self._start_ai_turn(
+                prefix=self._t(
+                    f"你执{color_zh}，{self._level_zh(self.difficulty)}难度。",
+                    f"You play {color} on {self.difficulty}. ",
+                )
+            )
             return
         self.awaiting = "user"
-        self._say(f"You play {color} on {self.difficulty}. Your move.")
+        self._say(
+            self._t(
+                f"你执{color_zh}，{self._level_zh(self.difficulty)}难度，请走棋。",
+                f"You play {color} on {self.difficulty}. Your move.",
+            )
+        )
 
     def _calibrate_from_picture(self, image: np.ndarray) -> bool:
         found = calibrate_starting_view(image, self.config.warp_size)
         if found is None:
-            self._say("I need the pieces at the start before the first move. Put the piece back and press again.")
+            self._say(
+                self._t(
+                    "第一步前需要先把棋子摆回初始位置，放好后再按一次。",
+                    "I need the pieces at the start before the first move. Put the piece back and press again.",
+                )
+            )
             return False
         self.calibration = found
         warped = self.calibration.warp(image)
@@ -786,21 +802,36 @@ class CoachSession:
     def _apply_seen_position(self, text: str) -> None:
         seen = explain_position(self.board, self.pending_ai, text)
         if seen.status == "unreadable":
-            self._say("I looked at the picture and could not read the pieces. Show the whole board and press again.")
+            self._say(
+                self._t(
+                    "照片里没看清棋子，请让整个棋盘完整入镜后再按一次。",
+                    "I looked at the picture and could not read the pieces. Show the whole board and press again.",
+                )
+            )
             return
         if seen.status == "unchanged":
             if self.pending_ai is not None:
-                self._say("I do not see the piece I asked for yet. Place it, then press again.")
+                self._say(
+                    self._t(
+                        "还没看到我要求移走的那个棋子，请先帮我走好再按一次。",
+                        "I do not see the piece I asked for yet. Place it, then press again.",
+                    )
+                )
                 return
             if self.board.board_fen() == chess.STARTING_BOARD_FEN and not self.board.move_stack:
-                self._say("I see the starting position. Your move.")
+                self._say(self._t("看到初始棋局了，请走棋。", "I see the starting position. Your move."))
                 return
-            self._say("I do not see a new move yet.")
+            self._say(self._t("还没看到新的走子变化。", "I do not see a new move yet."))
             return
         if seen.status == "reply_only":
             self._commit_ai_move(from_camera=True, announce=False)
             if self.awaiting != "game_over":
-                self._say("I see my piece. Make your move, then press the button.")
+                self._say(
+                    self._t(
+                        "看到我的棋子了，轮到你走，走完按一下按键。",
+                        "I see my piece. Make your move, then press the button.",
+                    )
+                )
             return
         if seen.status == "unique" and seen.move is not None:
             if self.pending_ai is not None:
@@ -811,16 +842,26 @@ class CoachSession:
         if seen.status == "promotion":
             self.candidates = seen.moves
             self.awaiting = "promotion"
-            self._say("Which piece did you promote to?")
+            self._say(self._t("你想升变成什么棋子？", "Which piece did you promote to?"))
             return
         if seen.status == "ambiguous":
             scratch = self.board.copy(stack=False)
             if self.pending_ai is not None and self.pending_ai in scratch.legal_moves:
                 scratch.push(self.pending_ai)
             names = ", ".join(scratch.san(move) for move in seen.moves)
-            self._say(f"I see more than one possible move: {names}.")
+            self._say(
+                self._t(
+                    f"看到不止一种可能的走法：{names}。",
+                    f"I see more than one possible move: {names}.",
+                )
+            )
             return
-        self._say("I can see the board, but that position is not one legal move from here. Press again after the pieces are settled.")
+        self._say(
+            self._t(
+                "看到棋盘了，但这步局面和规则对不上，请放稳棋子后再按一次。",
+                "I can see the board, but that position is not one legal move from here. Press again after the pieces are settled.",
+            )
+        )
 
     def _button_look(self, image: np.ndarray) -> None:
         started = time.perf_counter()
@@ -854,7 +895,12 @@ class CoachSession:
                 self._adopt_frame(observation)
                 self._commit_ai_move(from_camera=True, announce=False)
                 if self.awaiting != "game_over":
-                    self._say("I see my piece. Make your move, then press the button.")
+                    self._say(
+                        self._t(
+                            "看到我的棋子了，轮到你走，走完按一下按键。",
+                            "I see my piece. Make your move, then press the button.",
+                        )
+                    )
             elif decision.status == "unique" and decision.moves:
                 self._adopt_frame(observation)
                 self._commit_ai_move(from_camera=True, announce=False)
